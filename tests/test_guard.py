@@ -239,6 +239,30 @@ class TestProbeSession(unittest.TestCase):
         self.assertEqual(sessions, [0, 0, 1])
         self.assertEqual(state.probe_session_seq, 1)
 
+    def test_ok_probe_is_logged(self):
+        tmp = tempfile.mkdtemp()
+        cfg = guard.Config(router_base="http://9router:20128",
+                           probe_model="oc/x-free",
+                           state_file=os.path.join(tmp, "state.json"))
+        events = []
+
+        def fake_probe(*_args, **_kwargs):
+            return ("ok", 200, "{}", 0, "oc/x-free", False, 0.0)
+
+        state = guard.HopState()
+        orig = (guard.probe_with_fallback, guard.fetch_free_models,
+                guard.log)
+        guard.probe_with_fallback = fake_probe
+        guard.fetch_free_models = lambda _cfg: []
+        guard.log = lambda _level, event, **_kw: events.append(event)
+        try:
+            res = guard.probe_cycle(cfg, state, now=1_764_547_200.0)
+        finally:
+            (guard.probe_with_fallback, guard.fetch_free_models,
+             guard.log) = orig
+        self.assertEqual(res["classification"], "ok")
+        self.assertIn("probe_ok", events)
+
 
 class TestRecordHop(unittest.TestCase):
     def test_success_resets_failures_and_burns_prefix(self):

@@ -1322,6 +1322,11 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
             # (saves bucket quota).
             next_delay = max(adaptive_probe_interval(cfg, state.ok_streak),
                              retry_after)
+            # Successful probes are logged too: without this, a healthy
+            # guard is indistinguishable from a hung one in the logs.
+            log("info", "probe_ok", http_status=status, model=model_used,
+                stream=used_stream, ok_streak=state.ok_streak,
+                next_delay_s=int(next_delay))
             break
         state.ok_streak = 0
         # Rate class (generic RPM): wait 30-60s and probe again ONCE in
