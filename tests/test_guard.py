@@ -263,6 +263,124 @@ class TestProbeSession(unittest.TestCase):
         self.assertEqual(res["classification"], "ok")
         self.assertIn("probe_ok", events)
 
+    def test_user_wall_rerolls_before_probing(self):
+        tmp = tempfile.mkdtemp()
+        cfg = guard.Config(router_base="http://9router:20128",
+                           probe_model="oc/x-free",
+                           state_file=os.path.join(tmp, "state.json"))
+        now = 1_764_547_200.0
+        events = []
+        probes = []
+
+        def fake_probe(_cfg, candidates, probe_fn=None, session_seq=0):
+            probes.append((list(candidates), session_seq))
+            return ("ok", 200, "{}", 0, "oc/x-free", False, 0.0)
+
+        hops = []
+
+        def fake_hop(_cfg, payload=None):
+            hops.append(payload)
+            return True, {"ok": True, "old_ip": "2a09:bac5:3a23::1",
+                          "new_ip": "2a09:bac5:3a27::1"}
+
+        state = guard.HopState(last_user_error_model="oc/user-model")
+        orig = (guard.probe_with_fallback, guard.request_hop,
+                guard.fetch_free_models, guard.log)
+        guard.probe_with_fallback = fake_probe
+        guard.request_hop = fake_hop
+        guard.fetch_free_models = lambda _cfg: []
+        guard.log = lambda _level, event, **kw: events.append((event, kw))
+        try:
+            res = guard.probe_cycle(cfg, state, now=now, trigger="logs")
+        finally:
+            (guard.probe_with_fallback, guard.request_hop,
+             guard.fetch_free_models, guard.log) = orig
+
+        self.assertEqual(res["classification"], "ok")
+        self.assertTrue(res["hopped"])
+        self.assertTrue(res["hop_ok"])
+        self.assertEqual(len(hops), 1)
+        self.assertEqual(hops[0]["reason"], "user_wall")
+        # The probe runs after the hop, on the fresh egress, once.
+        self.assertEqual(len(probes), 1)
+        self.assertEqual(probes[0][1], 0)
+        # The user's model is still the first candidate.
+        self.assertEqual(probes[0][0][0], "oc/user-model")
+        self.assertEqual(state.last_hop_at, now)
+
+        names = [e for e, _ in events]
+        self.assertIn("user_wall_reroll", names)
+        self.assertIn("hop_result", names)
+        self.assertIn("user_wall_egress_ok", names)
+        verdict = [kw for e, kw in events if e == "user_wall_egress_ok"][0]
+        self.assertTrue(verdict["rerolled"])
+
+    def test_user_wall_reroll_is_debounced_after_a_recent_hop(self):
+        tmp = tempfile.mkdtemp()
+        cfg = guard.Config(router_base="http://9router:20128",
+                           probe_model="oc/x-free",
+                           state_file=os.path.join(tmp, "state.json"))
+        now = 1_764_547_200.0
+        events = []
+        hops = []
+
+        def fake_probe(*_args, **_kwargs):
+            return ("ok", 200, "{}", 0, "oc/x-free", False, 0.0)
+
+        def fake_hop(_cfg, payload=None):
+            hops.append(payload)
+            return True, {}
+
+        state = guard.HopState(last_hop_at=now - 3,
+                               last_user_error_model="oc/user-model")
+        orig = (guard.probe_with_fallback, guard.request_hop,
+                guard.fetch_free_models, guard.log)
+        guard.probe_with_fallback = fake_probe
+        guard.request_hop = fake_hop
+        guard.fetch_free_models = lambda _cfg: []
+        guard.log = lambda _level, event, **kw: events.append((event, kw))
+        try:
+            res = guard.probe_cycle(cfg, state, now=now, trigger="logs")
+        finally:
+            (guard.probe_with_fallback, guard.request_hop,
+             guard.fetch_free_models, guard.log) = orig
+
+        self.assertEqual(res["classification"], "ok")
+        self.assertFalse(res["hopped"])
+        self.assertEqual(hops, [])
+        names = [e for e, _ in events]
+        self.assertIn("user_wall_hop_skipped", names)
+        verdict = [kw for e, kw in events if e == "user_wall_egress_ok"][0]
+        self.assertFalse(verdict["rerolled"])
+
+    def test_user_wall_rerolls_without_a_probe_model(self):
+        tmp = tempfile.mkdtemp()
+        cfg = guard.Config(router_base="http://9router:20128",
+                           state_file=os.path.join(tmp, "state.json"))
+        now = 1_764_547_200.0
+        hops = []
+
+        def fake_hop(_cfg, payload=None):
+            hops.append(payload)
+            return True, {"ok": True, "old_ip": "2a09:bac5:3a23::1",
+                          "new_ip": "2a09:bac5:3a27::1"}
+
+        state = guard.HopState()
+        orig = (guard.request_hop, guard.fetch_free_models)
+        guard.request_hop = fake_hop
+        guard.fetch_free_models = lambda _cfg: []
+        try:
+            res = guard.probe_cycle(cfg, state, now=now, trigger="logs")
+        finally:
+            (guard.request_hop, guard.fetch_free_models) = orig
+
+        self.assertTrue(res["hopped"])
+        self.assertTrue(res["hop_ok"])
+        self.assertEqual(len(hops), 1)
+        self.assertEqual(hops[0]["reason"], "user_wall")
+        # Verify the new egress soon instead of waiting a full interval.
+        self.assertEqual(res["next_delay_s"], cfg.reprobe_after_hop_s)
+
 
 class TestRecordHop(unittest.TestCase):
     def test_success_resets_failures_and_burns_prefix(self):

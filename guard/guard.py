@@ -4,11 +4,12 @@
 How it works, and its limits:
   The guard cannot see user requests in real time. 9Router is not forked
   and exposes no event hook. The available signals are periodic probes
-  and polling the 9Router request-details endpoint. A probe is a small
-  request to /v1/chat/completions using an OpenCode Free model. If the
-  response indicates a limit (HTTP 429 / "free limit" / quota), the guard
-  asks the internal control endpoint for a hop (a new WARP MASQUE
-  identity), then probes again to verify the new egress.
+  and polling the 9Router request-details endpoint. A new user error is
+  handled immediately: the guard hops first, then probes the new egress.
+  A probe is a small request to /v1/chat/completions using an OpenCode
+  Free model. If the response indicates a limit (HTTP 429 / "free limit" /
+  quota), the guard asks the internal control endpoint for a hop (a new
+  WARP MASQUE identity), then probes again to verify the new egress.
 
   Probes consume free quota. The default interval is therefore loose
   (600 seconds) and can be disabled with PROBE_ENABLED=false if manual
@@ -98,10 +99,14 @@ class Config:
     watchdog_enabled: bool = True
     watchdog_interval_s: int = 300
     # Polling 9Router request-details as a fast probe trigger. A new user
-    # error record triggers an immediate classification probe. The API
+    # error record triggers an immediate hop and then a probe. The API
     # redacts error bodies, so the poll is only a trigger.
     logs_poll_enabled: bool = True
     logs_poll_interval_s: int = 20
+    # A user 429 rerolls first (openhop-style) instead of probing an
+    # egress that already told the user "limit". This gap only debounces
+    # several error records from the same request.
+    user_wall_min_gap_s: int = 12
     router_password: str = ""     # dashboard password (INITIAL_PASSWORD)
     pool_name: str = "ocproxyhop"
     expected_proxy_url: str = ""  # http://user:pass@ocproxyhop:1080
@@ -141,6 +146,8 @@ class Config:
             watchdog_interval_s=_int("WATCHDOG_INTERVAL_S", cls.watchdog_interval_s),
             logs_poll_enabled=os.environ.get("LOGS_POLL_ENABLED", "true").lower() != "false",
             logs_poll_interval_s=_int("LOGS_POLL_INTERVAL_S", cls.logs_poll_interval_s),
+            user_wall_min_gap_s=_int("USER_WALL_MIN_GAP_S",
+                                     cls.user_wall_min_gap_s),
             router_password=os.environ.get("ROUTER_PASSWORD", ""),
             pool_name=os.environ.get("POOL_NAME", cls.pool_name),
             expected_proxy_url=os.environ.get("EXPECTED_PROXY_URL", ""),
@@ -1142,7 +1149,7 @@ def _parse_detail_ts(value) -> float:
 
 def logs_poll_cycle(cfg: Config, state: HopState, admin=None,
                     now: float | None = None) -> bool:
-    """Poll request-details: a new user error -> True (trigger a probe now).
+    """Poll request-details: a new user error -> True (reroll + probe).
 
     Error records come from GET /api/usage/request-details
     ?provider=opencode&status=error (dashboard cookie; the API redacts
@@ -1187,7 +1194,7 @@ def logs_poll_cycle(cfg: Config, state: HopState, admin=None,
             log("warn", "logs_user_error_detected", detail_id=rid,
                 model=str(rec.get("model", "")), ts=ts or None,
                 note="new OpenCode Free error in request-details; "
-                     "classifying with an immediate probe")
+                     "rerolling the egress before the probe")
         state.seen_error_ids = list(seen)[-50:]
         save_state(cfg.state_file, state)
         return trigger
@@ -1250,6 +1257,60 @@ def log(level: str, event: str, **kw) -> None:
     print(json.dumps(rec, ensure_ascii=False), flush=True)
 
 
+def _reroll_for_user_wall(cfg: Config, state: HopState,
+                          now: float) -> tuple[bool, dict] | None:
+    """Hop before probing when a user request already hit the free limit.
+
+    Probing the current egress first answers the wrong question: the egress
+    can be healthy while the user's request is already blocked. openhop
+    rerolls on the limit and verifies the new address afterwards; the guard
+    does the same. Returns (ok, result), or None when the reroll is debounced.
+    """
+    if state.last_hop_at and now - state.last_hop_at < cfg.user_wall_min_gap_s:
+        log("warn", "user_wall_hop_skipped", reason="recent_hop",
+            since_hop_s=int(now - state.last_hop_at),
+            user_model=state.last_user_error_model or None,
+            note="a hop just ran; probing the current egress instead of "
+                 "burning another identity")
+        return None
+    if state.last_failure_at and now - state.last_failure_at < cfg.backoff_s:
+        log("warn", "user_wall_hop_skipped", reason="hop_backoff",
+            backoff_left_s=int(cfg.backoff_s - (now - state.last_failure_at)),
+            user_model=state.last_user_error_model or None,
+            note="the last hop failed; probing the current egress while the "
+                 "hop endpoint backs off")
+        return None
+    if state.pause_until and now < state.pause_until:
+        log("warn", "user_wall_hop_skipped", reason="pause",
+            pause_left_s=int(state.pause_until - now),
+            user_model=state.last_user_error_model or None,
+            note="the egress hunt is paused after repeated spent addresses; "
+                 "probing the current egress")
+        return None
+    if state.failed_hops >= cfg.max_failed_hops:
+        log("warn", "user_wall_hop_skipped", reason="failed_hop_cap",
+            failed_hops=state.failed_hops,
+            user_model=state.last_user_error_model or None,
+            note="the failed-hop cap is reached; probing the current egress")
+        return None
+    log("warn", "user_wall_reroll", reason="user_error",
+        user_model=state.last_user_error_model or None,
+        note="a user request failed; getting a new egress before probing")
+    ok, result = request_hop(cfg, {
+        "reason": "user_wall",
+        "spent_streak": state.spent_streak})
+    old_prefix = prefix64(str(result.get("old_ip", "")))
+    record_hop_result(state, ok, now, old_prefix)
+    if ok and result.get("new_ip"):
+        state.current_canon = prefix64(str(result["new_ip"]))
+    save_state(cfg.state_file, state)
+    log("info" if ok else "error", "hop_result", ok=ok,
+        provider=result.get("provider"), old_ip=result.get("old_ip"),
+        new_ip=result.get("new_ip"), failed_hops=state.failed_hops,
+        hunt_hops=1, reason="user_wall")
+    return ok, result
+
+
 def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
                 now: float | None = None, trigger: str = "periodic",
                 user_model: str = "") -> dict:
@@ -1259,10 +1320,13 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
     hopped (bool), hop_ok (bool|None), next_delay_s, last_working_model.
     After a hop, next_delay = reprobe_after_hop_s (verify the new egress
     is not spent quickly) instead of the full interval.
-    trigger="logs" (a user wall from request-details) is exempt from the
-    probe budget; trigger="periodic" counts against it. user_model (the
-    last user error model) is placed at the front of the candidates.
+    trigger="logs" (a user wall from request-details) rerolls first, then
+    probes the new egress; it is exempt from the probe budget.
+    trigger="periodic" counts against it. user_model (the last user error
+    model) is placed at the front of the candidates.
     """
+    real_clock = now is None
+    now = time.time() if now is None else now
     candidates: list[str] = []
     for m in [user_model or state.last_user_error_model, cfg.probe_model,
               last_working_model, *fetch_free_models(cfg)]:
@@ -1270,13 +1334,22 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
             candidates.append(m)
     if not candidates:
         log("warn", "probe_model_missing",
-            note="PROBE_MODEL is empty and /v1/models returned no oc/* model; probe skipped")
+            note="PROBE_MODEL is empty and /v1/models returned no oc/* model; "
+                 "probe skipped")
+        hopped = False
+        hop_ok: bool | None = None
+        if trigger == "logs":
+            # A user wall is still actionable without a probe model: reroll
+            # now, verify on the next cycle when the catalog is readable.
+            pre = _reroll_for_user_wall(cfg, state, now)
+            if pre is not None:
+                hop_ok = pre[0]
+                hopped = True
         return {"classification": "unknown", "http_status": 0, "model_used": "",
-                "used_stream": False, "hopped": False, "hop_ok": None,
-                "next_delay_s": cfg.probe_interval_s,
+                "used_stream": False, "hopped": hopped, "hop_ok": hop_ok,
+                "next_delay_s": (cfg.reprobe_after_hop_s if hopped
+                                 else cfg.probe_interval_s),
                 "last_working_model": last_working_model}
-    real_clock = now is None
-    now = time.time() if now is None else now
     # Probe budget: only idle periodic cycles count; log-triggered cycles
     # (a real user wall) are never blocked by the budget.
     budget_ok, budget_reason = probe_budget_ok(cfg, state, now, kind=trigger)
@@ -1300,10 +1373,29 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
     hopped = False
     hop_ok: bool | None = None
     hunt_hops = 0
+    user_wall_hopped = False
     classification, status, snippet, retry_after = "unknown", 0, "", 0
     model_used, used_stream, back_at = "", False, 0.0
     next_delay = cfg.probe_interval_s
     rate_retried = False
+    # A user error is the one signal that this egress is not serving the
+    # user right now. openhop rerolls first and verifies with its own chat
+    # afterwards; probing an egress that already failed the user's request
+    # only delays the reroll.
+    if trigger == "logs":
+        pre = _reroll_for_user_wall(cfg, state, now)
+        if pre is not None:
+            ok, _result = pre
+            hopped = True
+            hop_ok = ok
+            hunt_hops = 1
+            user_wall_hopped = bool(ok)
+            if ok:
+                if real_clock:
+                    time.sleep(cfg.hunt_settle_s)
+                    now = time.time()
+                else:
+                    now += cfg.hunt_settle_s
     while True:
         (classification, status, snippet, retry_after,
          model_used, used_stream, back_at) = probe_with_fallback(
@@ -1326,7 +1418,27 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
             # guard is indistinguishable from a hung one in the logs.
             log("info", "probe_ok", http_status=status, model=model_used,
                 stream=used_stream, ok_streak=state.ok_streak,
-                next_delay_s=int(next_delay))
+                next_delay_s=int(next_delay), trigger=trigger,
+                user_model=state.last_user_error_model or None)
+            # A user error triggered this cycle. If the reroll ran, this
+            # probe verified the new egress; if it was debounced, this is
+            # the egress the user is already on. Either way the next step
+            # is on the client side (retry / new chat), not another hop.
+            if trigger == "logs":
+                if user_wall_hopped:
+                    note = ("the user request failed and the guard "
+                            "rerolled; this new egress answered the probe. "
+                            "Retry the request. If this chat stays limited, "
+                            "start a new chat or switch free model.")
+                else:
+                    note = ("the user request failed but the reroll was "
+                            "debounced; this egress answered the probe. "
+                            "Retry, or start a new chat if the same chat "
+                            "stays limited.")
+                log("warn", "user_wall_egress_ok",
+                    rerolled=user_wall_hopped,
+                    user_model=state.last_user_error_model or None,
+                    probe_model=model_used, note=note)
             break
         state.ok_streak = 0
         # Rate class (generic RPM): wait 30-60s and probe again ONCE in
@@ -1413,13 +1525,21 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
         if not allowed:
             log("warn", "hop_skipped", reason=reason, body=snippet[:200])
             # Schedule the next probe for when a hop is allowed again,
-            # not after the full interval.
-            waits = [cfg.hunt_gap_s]
-            if state.pause_until and now < state.pause_until:
-                waits.append(int(state.pause_until - now))
-            if state.last_hop_at:
-                waits.append(int(cfg.cooldown_s - (now - state.last_hop_at)))
-            next_delay = max(1, min(w for w in waits if w > 0) if any(w > 0 for w in waits) else cfg.hunt_gap_s)
+            # not after the full interval. A failed hop owns a longer
+            # backoff; do not re-probe every hunt_gap through it.
+            hunting = bool(state.last_ok_hop_at) and (
+                now - state.last_ok_hop_at) <= cfg.rewall_s
+            backoff_left = (cfg.backoff_s - (now - state.last_failure_at)
+                            if state.last_failure_at else 0)
+            if backoff_left > 0 and not hunting:
+                next_delay = max(1, int(backoff_left))
+            else:
+                waits = [cfg.hunt_gap_s]
+                if state.pause_until and now < state.pause_until:
+                    waits.append(int(state.pause_until - now))
+                if state.last_hop_at:
+                    waits.append(int(cfg.cooldown_s - (now - state.last_hop_at)))
+                next_delay = max(1, min(w for w in waits if w > 0) if any(w > 0 for w in waits) else cfg.hunt_gap_s)
             save_state(cfg.state_file, state)
             break
         log("warn", "limit_detected", body=snippet[:200])
@@ -1548,7 +1668,9 @@ def run(cfg: Config) -> int:
             next_logs_poll = time.time() + cfg.logs_poll_interval_s
 
         if probe_now:
-            result = probe_cycle(cfg, state, last_working_model, now=now,
+            # No `now` here: let probe_cycle use the real clock so rate
+            # waits and post-hop settle actually sleep in production.
+            result = probe_cycle(cfg, state, last_working_model,
                                  trigger=probe_trigger,
                                  user_model=state.last_user_error_model)
             last_working_model = result["last_working_model"]

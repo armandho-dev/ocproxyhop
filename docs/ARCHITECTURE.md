@@ -58,6 +58,13 @@ Signals:
 - Periodic probes to `/v1/chat/completions` using an available free model.
   Probes consume quota, so the interval is adaptive and capped per UTC day.
 
+A user error is not just an early-warning signal: the user is already blocked.
+The guard therefore hops first and probes the new egress afterwards. It does not
+probe the old egress first, because a healthy old address would still leave the
+user blocked. Multiple error records from the same request are debounced by
+`USER_WALL_MIN_GAP_S`. Periodic probes keep the early-warning path and do not
+hop while the egress answers.
+
 Main classifications:
 
 | Class | Meaning | Action |
@@ -81,14 +88,17 @@ Hop sequence:
 5. Mark the old bucket burnt, increment the epoch, and save state.
 6. On failure, restore the old config and restart usque.
 
-After a hop the guard probes again in about 15 seconds. If the limit reappears
-with the same reset time on a different `/64`, the probe chat itself is treated
-as limited: the guard rotates its session hint and probes the same egress again.
-A different reset time means the new bucket is spent and the guard looks for
-another hop. After several consecutive failures it pauses.
+After a user wall, the guard rerolls first and then probes the new egress. A
+successful probe means the new address works; retry the request. If the same
+chat stays limited, start a new chat or switch free model. On periodic probes,
+the guard probes before hopping. If a limit reappears with the same reset time on
+a different `/64`, the probe chat itself is treated as limited: the guard rotates
+its session hint and probes the same egress again. A different reset time means
+the new bucket is spent and the guard looks for another hop. After several
+consecutive failures it pauses.
 
 Free quota is counted per egress block: IPv6 per `/64`, IPv4 per address.
-OpenCode can also bind a limit to a chat, so a chat that hit the limit stays
+OpenCode can also bind a limit to a chat, so a chat that hit the limit may stay
 limited on every egress; the guard handles that case with a fresh probe chat.
 Rotation does not help when every bucket obtained is already spent.
 

@@ -31,8 +31,10 @@ with 502.
   and provisions a guard API key.
 - **Egress.** `usque` exposes a local SOCKS5 endpoint to WARP. A reconcile loop
   keeps the process alive and registers a new identity after tunnel failures.
-- **Rotation.** The guard detects `429 FreeUsageLimitError`, requests a hop, and
-  verifies that the new egress is `warp=on` with a different IPv6 `/64`.
+- **Rotation.** A user `429 FreeUsageLimitError` triggers an immediate hop, then
+  the guard probes the new egress. Periodic probes catch limits before a user
+  request. A hop replaces the WARP identity and verifies `warp=on` with a
+  different IPv6 `/64`.
 - **Catalog sync.** Free model IDs and the `x-opencode-client` header are kept
   in sync with the upstream OpenCode catalog.
 - **Watchdog.** Pool state, Strict Proxy, and the provider binding are checked
@@ -93,6 +95,7 @@ Every variable is listed in `.env.example`. The ones changed most often:
 | `OPENCODE_SYNC_ENABLED` | `true` | Sync free models and header |
 | `OPENCODE_SYNC_INTERVAL_S` | `21600` | Sync interval; minimum effective 5 minutes |
 | `PROBE_INTERVAL_S` / `PROBE_DAILY_BUDGET` | `600` / `40` | Guard probe interval and UTC daily budget |
+| `USER_WALL_MIN_GAP_S` | `12` | Debounce for rerolls triggered by a user `429` |
 | `WATCHDOG_INTERVAL_S` | `300` | Pool and binding verification interval |
 | `OC_IMAGE_TAG` | `latest` | Image tag; use a previous SHA to roll back |
 
@@ -148,11 +151,13 @@ Roll back by setting `OC_IMAGE_TAG` to a previous SHA and deploying again.
 - **Tunnel does not come up, or `warp=off`.** The network blocks UDP. Set
   `MASQUE_HTTP2=1`. If the network forces an HTTP proxy, set
   `MASQUE_UPSTREAM_PROXY`.
-- **429 returns after a hop.** If the reset time is the same on the new egress,
-  the probe chat itself is limited; the guard rotates to a fresh probe chat. If
-  the reset time differs, the new bucket is already spent: the guard marks the
-  old bucket, looks for another egress, and pauses after repeated failures. The
-  quota usually resets around 01:05 UTC.
+- **429 returns after a hop.** A user `429` rerolls first and then probes the new
+  egress, so a successful probe means the new address works. Retry the request;
+  if the same chat stays limited, start a new chat or switch free model. If the
+  reset time is the same on the new egress, the probe chat itself is limited and
+  the guard rotates its probe session. If the reset time differs, the new bucket
+  is already spent: the guard marks the old bucket, looks for another egress,
+  and pauses after repeated failures. The quota usually resets around 01:05 UTC.
 - **Free models are missing.** Sync needs `ROUTER_PASSWORD` and outbound access
   to `opencode.ai`. Check the `[opencode-sync]` logs.
 - **Container restarts repeatedly.** Usually 9Router is not healthy yet or the
@@ -197,6 +202,9 @@ tests/                 Python unit tests
   host.
 - IP rotation is not a guarantee. If every bucket is already spent, or the limit
   is tied to a session or fingerprint, a hop will not help.
+- This proxy only controls the egress. Unlike openhop, it cannot type
+  "continue" in the OpenCode client and it has no Tor fallback. After a reroll,
+  retry the request or start a new chat.
 
 ## License
 
