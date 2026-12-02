@@ -79,7 +79,27 @@ func RunAutosetup(ctx context.Context, cfg config.Config) (int, AutosetupState) 
 	}
 	log.Printf("[autosetup] login OK")
 
+	pools, err := client.ListPools(ctx)
+	if err != nil {
+		return fail("pool_failed", fmt.Errorf("list proxy pools: %w", err))
+	}
+	var livePool *Pool
+	for i := range pools {
+		if pools[i].Name == cfg.PoolName {
+			livePool = &pools[i]
+			break
+		}
+	}
+
 	candidates := buildProxyCandidates(cfg, info)
+	// A previous deployment may already have a working pool URL. Test it
+	// first: discovery can fail after a recreate (for example a changed
+	// Docker socket GID), but 9Router may still resolve the old host.
+	if livePool != nil && cfg.ProxyHost == "" && cfg.ProxyURLOverride == "" {
+		if existing, ok := candidateFromPoolURL(cfg, livePool.ProxyURL); ok {
+			candidates = prependCandidate(existing, candidates)
+		}
+	}
 	for _, c := range candidates {
 		st.ProxyCandidates = append(st.ProxyCandidates, c.URL)
 	}
@@ -90,7 +110,6 @@ func RunAutosetup(ctx context.Context, cfg config.Config) (int, AutosetupState) 
 	var chosen Candidate
 	var poolID string
 	var lastErr error
-	var lastReachable Candidate
 
 	tryCandidate := func(c Candidate) bool {
 		log.Printf("[autosetup] trying proxy URL %s (%s)", RedactURL(c.URL), c.Source)
@@ -126,9 +145,6 @@ func RunAutosetup(ctx context.Context, cfg config.Config) (int, AutosetupState) 
 			}
 			return true
 		}
-		if result.Status != 0 {
-			lastReachable = c
-		}
 		lastErr = fmt.Errorf("pool test failed for %s: status=%d error=%s", c.Host, result.Status, result.Error)
 		return false
 	}
@@ -139,39 +155,28 @@ func RunAutosetup(ctx context.Context, cfg config.Config) (int, AutosetupState) 
 		}
 	}
 
-	// HTTP CONNECT is the primary path. socks5:// is only a fallback for
-	// clients whose HTTP proxy path fails while the proxy itself is
-	// reachable (the front proxy serves both on the same port). Try the
-	// most recently reachable host once, not every host again.
-	if chosen.URL == "" && cfg.ProxyURLOverride == "" {
-		host := candidates[0].Host
-		if lastReachable.Host != "" {
-			host = lastReachable.Host
-		}
-		socks := Candidate{
-			Host:   host,
-			URL:    cfg.ProxyURLScheme("socks5", host),
-			Source: "socks5-fallback",
-			Scheme: "socks5",
-		}
-		st.ProxyCandidates = append(st.ProxyCandidates, socks.URL)
-		log.Printf("[autosetup] HTTP test failed; trying SOCKS5 fallback %s", RedactURL(socks.URL))
-		tryCandidate(socks)
-	}
-
 	if chosen.URL == "" {
-		// Keep the pool active + strict + bound with the most likely URL.
-		// A failed test deactivates the pool; strictProxy + inactive means
-		// fail-closed 502, not a direct-IP leak.
-		primary := candidates[0]
-		id, _, _ := upsertPool(ctx, client, cfg, primary.URL)
-		if id != "" {
+		// Keep the pool active + strict + bound. Prefer the URL that was
+		// already configured: a transient discovery failure must not replace
+		// a working pool with an untested guess. A failed test deactivates
+		// the pool; strictProxy + active means fail-closed 502, not a
+		// direct-IP leak.
+		keep := candidates[0]
+		if livePool != nil {
+			if existing, ok := candidateFromPoolURL(cfg, livePool.ProxyURL); ok {
+				keep = existing
+			}
+		}
+		id, _, err := upsertPool(ctx, client, cfg, keep.URL)
+		if err != nil {
+			lastErr = errors.Join(lastErr, fmt.Errorf("restore pool: %w", err))
+		} else if id != "" {
 			_ = client.BindProviderPool(ctx, "opencode", id)
-			_ = reactivatePool(ctx, client, cfg, id, primary.URL)
+			_ = reactivatePool(ctx, client, cfg, id, keep.URL)
 			st.PoolID = id
-			st.ProxyURL = primary.URL
-			st.ProxyHost = primary.Host
-			st.ProxyScheme = primary.Scheme
+			st.ProxyURL = keep.URL
+			st.ProxyHost = keep.Host
+			st.ProxyScheme = keep.Scheme
 			if st.ProxyScheme == "" {
 				st.ProxyScheme = "http"
 			}
@@ -179,9 +184,13 @@ func RunAutosetup(ctx context.Context, cfg config.Config) (int, AutosetupState) 
 		if lastErr == nil {
 			lastErr = errors.New("all proxy URL candidates failed")
 		}
-		return fail("pool_test_failed", fmt.Errorf(
+		err = fmt.Errorf(
 			"pool test failed for every candidate (%d). The pool is kept active+strict+bound (%s) so it fails closed instead of going direct. Last error: %w",
-			len(st.ProxyCandidates), RedactURL(primary.URL), lastErr))
+			len(st.ProxyCandidates), RedactURL(keep.URL), lastErr)
+		if len(info.Notes) > 0 {
+			err = fmt.Errorf("%w. Discovery: %s", err, strings.Join(info.Notes, "; "))
+		}
+		return fail("pool_test_failed", err)
 	}
 
 	if err := verifyPool(ctx, client, poolID); err != nil {
@@ -336,6 +345,14 @@ func buildProxyCandidates(cfg config.Config, info *discovery.Info) []Candidate {
 	if info == nil || len(info.SharedNetworks) == 0 {
 		hosts = append(hosts, cfg.ProxyAlias, "ocproxyhop", "host.docker.internal")
 	}
+	// When the Docker socket is unavailable, 9Router's own bridge gateway is
+	// the most likely route to the published port, but discovery cannot read
+	// it. Try the common Docker bridge gateways as a last resort.
+	if cfg.DockerDiscovery && info != nil && !info.DockerAvailable {
+		for i := 17; i <= 31; i++ {
+			hosts = append(hosts, fmt.Sprintf("172.%d.0.1", i))
+		}
+	}
 	hosts = dedupe(hosts)
 
 	seen := map[string]bool{}
@@ -349,6 +366,30 @@ func buildProxyCandidates(cfg config.Config, info *discovery.Info) []Candidate {
 		out = append(out, Candidate{Host: host, URL: u, Source: "auto", Scheme: "http"})
 	}
 	return out
+}
+
+// candidateFromPoolURL rebuilds a pool candidate from an existing URL with
+// the current credentials and port. The URL itself may contain a password
+// from an older state volume; the host is the useful part.
+func candidateFromPoolURL(cfg config.Config, raw string) (Candidate, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return Candidate{}, false
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return Candidate{}, false
+	}
+	host := u.Hostname()
+	return Candidate{Host: host, URL: cfg.ProxyURL(host), Source: "existing pool", Scheme: "http"}, true
+}
+
+func prependCandidate(c Candidate, list []Candidate) []Candidate {
+	for _, existing := range list {
+		if existing.URL == c.URL {
+			return list
+		}
+	}
+	return append([]Candidate{c}, list...)
 }
 
 func upsertPool(ctx context.Context, client *Client, cfg config.Config, proxyURL string) (string, bool, error) {

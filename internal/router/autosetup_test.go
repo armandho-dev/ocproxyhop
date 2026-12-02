@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -102,6 +103,83 @@ func TestRunAutosetupPoolTestFailureKeepsFailClosed(t *testing.T) {
 	}
 }
 
+func TestRunAutosetupFailureKeepsExistingPoolURL(t *testing.T) {
+	fake, srv := newFakeDashboard(t)
+	defer srv.Close()
+	liveURL := "http://u:p@old-host:1080"
+	fake.pools = []Pool{{
+		ID: "pool-live", Name: "ocproxyhop", Type: "http", ProxyURL: liveURL,
+		IsActive: true, StrictProxy: true,
+	}}
+	fake.testOK = false
+	cfg := autosetupConfig(t, srv.URL)
+	cfg.ProxyHost = "" // exercise auto-discovery fallback
+
+	code, st := RunAutosetup(context.Background(), cfg)
+	if code == 0 {
+		t.Fatalf("expected failure, got state %+v", st)
+	}
+	if st.Status != "pool_test_failed" {
+		t.Fatalf("status = %q", st.Status)
+	}
+	want := cfg.ProxyURL("old-host")
+	if st.ProxyURL != want {
+		t.Fatalf("state proxy url = %q, want existing host with current credentials %q", st.ProxyURL, want)
+	}
+	if len(fake.pools) != 1 {
+		t.Fatalf("pools = %+v, want the existing pool only", fake.pools)
+	}
+	if fake.pools[0].ProxyURL != want || !fake.pools[0].IsActive || !fake.pools[0].StrictProxy {
+		t.Fatalf("existing pool was clobbered: %+v", fake.pools[0])
+	}
+	entry := fake.settings["opencode"].(map[string]any)
+	if entry["proxyPoolId"] != "pool-live" {
+		t.Fatalf("binding lost: %+v", fake.settings)
+	}
+}
+
+func TestRunAutosetupTestsExistingPoolURLFirst(t *testing.T) {
+	fake, srv := newFakeDashboard(t)
+	defer srv.Close()
+	fake.pools = []Pool{{
+		ID: "pool-live", Name: "ocproxyhop", Type: "http",
+		ProxyURL: "http://u:old-password@old-host:1080",
+		IsActive: true, StrictProxy: true,
+	}}
+	cfg := autosetupConfig(t, srv.URL)
+	cfg.ProxyHost = ""
+
+	code, st := RunAutosetup(context.Background(), cfg)
+	if code != 0 {
+		t.Fatalf("RunAutosetup code=%d status=%s error=%s", code, st.Status, st.Error)
+	}
+	want := cfg.ProxyURL("old-host")
+	if st.ProxyURL != want {
+		t.Fatalf("proxy url = %q, want %q", st.ProxyURL, want)
+	}
+	if fake.tests != 1 {
+		t.Fatalf("pool tests = %d, want 1 (existing URL should win immediately)", fake.tests)
+	}
+	if fake.lastPool.ProxyURL != want {
+		t.Fatalf("last pool url = %q, want %q", fake.lastPool.ProxyURL, want)
+	}
+}
+
+func TestRunAutosetupDoesNotUseSOCKS5Fallback(t *testing.T) {
+	fake, srv := newFakeDashboard(t)
+	defer srv.Close()
+	fake.testOK = false
+	cfg := autosetupConfig(t, srv.URL)
+	cfg.ProxyHost = ""
+
+	_, st := RunAutosetup(context.Background(), cfg)
+	for _, candidate := range st.ProxyCandidates {
+		if strings.HasPrefix(strings.ToLower(candidate), "socks5://") {
+			t.Fatalf("socks5 candidate should not be tested by 9Router: %s", candidate)
+		}
+	}
+}
+
 func TestRedactURL(t *testing.T) {
 	got := RedactURL("http://user:secret@proxy.internal:1080")
 	if got != "http://redacted@proxy.internal:1080" {
@@ -139,6 +217,26 @@ func TestBuildProxyCandidatesPrecedence(t *testing.T) {
 	}
 	if got[0].Host != "ocproxyhop" {
 		t.Fatalf("first auto host = %q", got[0].Host)
+	}
+}
+
+func TestBuildProxyCandidatesScansGatewaysWhenDockerUnavailable(t *testing.T) {
+	cfg := config.Config{
+		DockerDiscovery: true,
+		ProxyUser:       "u",
+		ProxyPass:       "p",
+		ProxyPort:       1080,
+		ProxyAlias:      "ocproxyhop",
+	}
+	got := buildProxyCandidates(cfg, &discovery.Info{DockerAvailable: false})
+	hosts := map[string]bool{}
+	for _, c := range got {
+		hosts[c.Host] = true
+	}
+	for _, want := range []string{"172.17.0.1", "172.18.0.1", "172.31.0.1"} {
+		if !hosts[want] {
+			t.Fatalf("gateway %s missing from candidates: %+v", want, got)
+		}
 	}
 }
 

@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"ocproxyhop/internal/config"
@@ -100,6 +103,22 @@ func TestFinishInfoAddsFallbacks(t *testing.T) {
 	}
 	if !contains(info.RouterHosts, "host.docker.internal:20128") {
 		t.Fatalf("router hosts missing host fallback: %v", info.RouterHosts)
+	}
+}
+
+func TestDockerAccessHintIncludesSocketAndGID(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "docker.sock")
+	if err := os.WriteFile(path, nil, 0o660); err != nil {
+		t.Fatal(err)
+	}
+	hint := dockerAccessHint("unix://" + path)
+	for _, want := range []string{path, "DOCKER_GID", "container uid="} {
+		if !strings.Contains(hint, want) {
+			t.Fatalf("hint %q missing %q", hint, want)
+		}
+	}
+	if hint := dockerAccessHint("tcp://docker:2375"); hint != "" {
+		t.Fatalf("tcp hint = %q, want empty", hint)
 	}
 }
 

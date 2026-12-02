@@ -52,6 +52,8 @@ Requirements:
 ```bash
 cp .env.example .env
 # set ROUTER_PASSWORD
+# On Linux, match the Docker socket group:
+# DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
 docker login ghcr.io   # package is private; use a PAT with read:packages
 docker compose pull
 docker compose up -d
@@ -83,7 +85,7 @@ Every variable is listed in `.env.example`. The ones changed most often:
 | `ROUTER_PASSWORD` | empty | Dashboard password; required for auto mode |
 | `AUTOSETUP_ENABLED` | `true` | `false` = configure the pool manually |
 | `NINE_ROUTER_API_KEY` | empty | 9Router API key for the guard in manual mode |
-| `DOCKER_GID` | `999` | Docker group ID on the host |
+| `DOCKER_GID` | `999` | Docker socket group; Docker Desktop uses `0`, also added as a fallback |
 | `PROXY_PASS` | generated | Front proxy password, stored in the state volume |
 | `HOP_TOKEN` | generated | Bearer token for the control `/hop` endpoint |
 | `PROXY_URL` | empty | Full pool URL when auto-discovery picks the wrong host |
@@ -163,6 +165,15 @@ Roll back by setting `OC_IMAGE_TAG` to a previous SHA and deploying again.
 - **Container restarts repeatedly.** Usually 9Router is not healthy yet or the
   Docker GID is wrong. With the published-port fallback, make sure port `1080`
   is reachable from 9Router.
+- **Pool test fails / 9Router cannot reach the proxy.** Check the
+  `[autosetup] discovery` lines. If the Docker socket is denied, the log prints
+  the socket GID and the container GID; set `DOCKER_GID` to the socket's group
+  and recreate the container. On Linux:
+  `DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)`. If discovery is disabled,
+  set `PROXY_HOST` to an address 9Router can reach (the host LAN IP, or
+  `host.docker.internal` on Docker Desktop) and keep port `1080` published.
+  Autosetup tests the URL already stored in the pool first, so a transient
+  discovery failure does not replace a working pool with a guess.
 
 ## Development
 

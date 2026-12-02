@@ -38,7 +38,9 @@ services:
       - ocproxyhop-state:/var/lib/ocproxyhop
       - /var/run/docker.sock:/var/run/docker.sock:ro
     group_add:
+      # Linux: the host's docker group. Docker Desktop: root (0).
       - "${DOCKER_GID:-999}"
+      - "${DOCKER_GID_FALLBACK:-0}"
     ports:
       - "${PROXY_PUBLISH_ADDR:-0.0.0.0}:${PROXY_PUBLISH_PORT:-1080}:1080"
     extra_hosts:

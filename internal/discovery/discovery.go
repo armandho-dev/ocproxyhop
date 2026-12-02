@@ -49,6 +49,9 @@ func Discover(ctx context.Context, cfg config.Config) *Info {
 	containers, err := client.ListContainers(ctx)
 	if err != nil {
 		info.Notes = append(info.Notes, "Docker list: "+err.Error())
+		if hint := dockerAccessHint(cfg.DockerHost); hint != "" {
+			info.Notes = append(info.Notes, hint)
+		}
 		return finishInfo(info, cfg)
 	}
 	info.DockerAvailable = true
@@ -233,6 +236,37 @@ func finishInfo(info *Info, cfg config.Config) *Info {
 	}
 	info.RouterHosts = unique(info.RouterHosts)
 	return info
+}
+
+// dockerAccessHint explains why the Docker socket may be unusable. The
+// container runs as an unprivileged user, so the socket's group must be added
+// with group_add (DOCKER_GID). Printing both GIDs turns an opaque "permission
+// denied" into an actionable configuration error.
+func dockerAccessHint(host string) string {
+	if !strings.HasPrefix(host, "unix://") {
+		return ""
+	}
+	path := strings.TrimPrefix(host, "unix://")
+	if path == "" {
+		path = "/var/run/docker.sock"
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Sprintf("Docker socket %s: %v (mount /var/run/docker.sock into the container)", path, err)
+	}
+	uid, gid, ownerOK := fileOwner(info)
+	groups, _ := os.Getgroups()
+	hint := fmt.Sprintf("Docker socket %s mode=%s", path, info.Mode())
+	if ownerOK {
+		hint += fmt.Sprintf(" uid=%d gid=%d", uid, gid)
+	}
+	hint += fmt.Sprintf("; container uid=%d gid=%d groups=%v", os.Getuid(), os.Getgid(), groups)
+	if ownerOK {
+		hint += fmt.Sprintf("; set DOCKER_GID=%d in .env and recreate the container if access is denied", gid)
+	} else {
+		hint += "; set DOCKER_GID to the socket's group if access is denied"
+	}
+	return hint
 }
 
 func localIPv4s() []string {

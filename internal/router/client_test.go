@@ -3,8 +3,10 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -69,7 +71,7 @@ func newFakeDashboard(t *testing.T) (*fakeDashboard, *httptest.Server) {
 				return
 			}
 			f.lastPool = spec
-			pool := Pool{ID: "pool-1", Name: spec.Name, Type: spec.Type, ProxyURL: spec.ProxyURL,
+			pool := Pool{ID: fmt.Sprintf("pool-%d", len(f.pools)+1), Name: spec.Name, Type: spec.Type, ProxyURL: spec.ProxyURL,
 				NoProxy: spec.NoProxy, IsActive: spec.IsActive, StrictProxy: spec.StrictProxy}
 			f.pools = append(f.pools, pool)
 			writeJSON(w, 201, map[string]any{"proxyPool": pool})
@@ -80,13 +82,19 @@ func newFakeDashboard(t *testing.T) (*fakeDashboard, *httptest.Server) {
 	mux.HandleFunc("/api/proxy-pools/", auth(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		path := r.URL.Path
-		if r.Method == http.MethodPost && len(path) > len("/test") && path[len(path)-len("/test"):] == "/test" {
+		rest := strings.TrimPrefix(r.URL.Path, "/api/proxy-pools/")
+		isTest := strings.HasSuffix(rest, "/test")
+		id := strings.TrimSuffix(rest, "/test")
+		if id == "" {
+			w.WriteHeader(404)
+			return
+		}
+		if r.Method == http.MethodPost && isTest {
 			f.tests++
 			ok := f.testOK
-			if !ok {
-				for i := range f.pools {
-					f.pools[i].IsActive = false
+			for i := range f.pools {
+				if f.pools[i].ID == id {
+					f.pools[i].IsActive = ok
 				}
 			}
 			writeJSON(w, 200, TestResult{OK: ok, Status: 200, StatusText: "OK"})
@@ -100,8 +108,11 @@ func newFakeDashboard(t *testing.T) (*fakeDashboard, *httptest.Server) {
 			}
 			f.lastPool = spec
 			for i := range f.pools {
-				if f.pools[i].ID == "pool-1" {
+				if f.pools[i].ID == id {
+					f.pools[i].Name = spec.Name
+					f.pools[i].Type = spec.Type
 					f.pools[i].ProxyURL = spec.ProxyURL
+					f.pools[i].NoProxy = spec.NoProxy
 					f.pools[i].IsActive = spec.IsActive
 					f.pools[i].StrictProxy = spec.StrictProxy
 				}

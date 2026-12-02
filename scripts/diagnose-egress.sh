@@ -55,6 +55,14 @@ if [ "$MODE" = "docker" ]; then
        http://127.0.0.1:18080/status' 2>/dev/null || echo "(status did not respond)"
 
   echo ""
+  echo "== Docker discovery (socket group must match DOCKER_GID) =="
+  docker exec "$CONTAINER" sh -c \
+    'ls -ln /var/run/docker.sock 2>/dev/null; id' 2>/dev/null || true
+  docker exec "$CONTAINER" sh -c \
+    'curl -fsS --unix-socket /var/run/docker.sock http://localhost/version 2>/dev/null | head -c 200' \
+    2>/dev/null || echo "(Docker socket is not accessible from the container)"
+
+  echo ""
   echo "== trace through the front proxy (127.0.0.1:1080) =="
   TRACE=$(docker exec "$CONTAINER" sh -c \
     'curl -fsS -x http://127.0.0.1:1080 \
