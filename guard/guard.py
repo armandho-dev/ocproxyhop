@@ -340,12 +340,16 @@ class HopState:
     seen_error_ids: list = field(default_factory=list)
     last_probe_end_at: float = 0.0
     # Streak dedup per egress (hop_since_limit: a successful hop since the
-    # last limit verdict) and the last user error model from logs. Equal
-    # back_at across egresses is the normal daily reset, never evidence of
-    # session binding, so it does not stop the hunt.
+    # last limit verdict) and the last user error model from logs.
     hop_since_limit: bool = False
     last_limit_at: float = 0.0
     streak_canon: str = ""
+    # Session-bound detection: the same reset time on two different
+    # egresses is the probe chat's own limit, not the IP's. Rotate the
+    # probe session hint so the next probe uses a fresh chat.
+    last_limit_back_at: float = 0.0
+    last_limit_canon: str = ""
+    probe_session_seq: int = 0
     last_user_error_model: str = ""
 
     def prune_burnt(self, now: float | None = None) -> None:
@@ -394,6 +398,9 @@ class HopState:
             "hop_since_limit": self.hop_since_limit,
             "last_limit_at": self.last_limit_at,
             "streak_canon": self.streak_canon,
+            "last_limit_back_at": self.last_limit_back_at,
+            "last_limit_canon": self.last_limit_canon,
+            "probe_session_seq": self.probe_session_seq,
             "last_user_error_model": self.last_user_error_model,
         }
 
@@ -427,10 +434,34 @@ class HopState:
             hop_since_limit=bool(d.get("hop_since_limit", False)),
             last_limit_at=float(d.get("last_limit_at", 0.0)),
             streak_canon=str(d.get("streak_canon", "")),
+            last_limit_back_at=float(d.get("last_limit_back_at", 0.0)),
+            last_limit_canon=str(d.get("last_limit_canon", "")),
+            probe_session_seq=int(d.get("probe_session_seq", 0)),
             last_user_error_model=str(d.get("last_user_error_model", "")),
         )
         st.prune_burnt()
         return st
+
+
+def probe_session_name(seq: int) -> str:
+    """x-session-id hint for the probe chat. A new seq means a fresh chat."""
+    return "ocproxyhop-probe" if seq <= 0 else f"ocproxyhop-probe-{seq}"
+
+
+def session_bound_limit(state: HopState, back_at: float,
+                        current_canon: str) -> bool:
+    """True when the same reset time follows a different egress.
+
+    OpenCode can bind the free limit to the chat, not the IP: a probe chat
+    that hit the limit stays limited on every new egress. The same back_at
+    (+-5s) on a different /64 is that signal. Comparing egresses avoids
+    treating a repeated daily reset on the same address as session-bound.
+    """
+    return bool(
+        back_at and state.last_limit_back_at
+        and abs(back_at - state.last_limit_back_at) <= 5
+        and current_canon and state.last_limit_canon
+        and current_canon != state.last_limit_canon)
 
 
 def decide_hop(classification: str, state: HopState, cfg: Config, now: float) -> tuple[bool, str]:
@@ -724,7 +755,7 @@ def fetch_free_model(cfg: Config) -> str:
 
 
 def probe_opencode_free(cfg: Config, model: str = "",
-                        stream: bool = False) -> tuple[str, int, str, int, float]:
+                        stream: bool = False, session_seq: int = 0) -> tuple[str, int, str, int, float]:
     """One small probe to OpenCode Free through 9Router.
 
     Returns (classification, http_status, body_snippet, retry_after_s,
@@ -732,6 +763,8 @@ def probe_opencode_free(cfg: Config, model: str = "",
     Free models use different protocols (chat/responses/messages, some
     stream-only), so the caller retries the stream variant when the
     non-stream variant returns "unavailable".
+    session_seq rotates the session hint when a limit turns out to be
+    bound to the probe chat rather than the egress.
     """
     payload = json.dumps({
         "model": model or cfg.probe_model,
@@ -740,11 +773,12 @@ def probe_opencode_free(cfg: Config, model: str = "",
         "max_tokens": 8,
     }).encode()
     headers = {"Content-Type": "application/json",
-               # Stable session hint: without this the 9Router OpenCode
-               # executor mints a new ses_ session per request. Quota is
-               # per-/64, so one stable session name keeps probes from
-               # creating new sessions continuously.
-               "x-session-id": "ocproxyhop-probe"}
+               # Session hint: without it the 9Router OpenCode executor
+               # mints a new ses_ session per request. The hint stays
+               # stable across egresses because quota is per-/64, but it
+               # rotates when the same reset time reappears on a new
+               # egress (session-bound limit).
+               "x-session-id": probe_session_name(session_seq)}
     if cfg.router_api_key:
         headers["Authorization"] = f"Bearer {cfg.router_api_key}"
     status, body, hdrs = http_request(
@@ -762,7 +796,7 @@ def probe_opencode_free(cfg: Config, model: str = "",
 
 
 def probe_with_fallback(cfg: Config, candidates: list[str],
-                        probe_fn=None) -> tuple[str, int, str, int, str, bool, float]:
+                        probe_fn=None, session_seq: int = 0) -> tuple[str, int, str, int, str, bool, float]:
     """Probe candidate models until a usable verdict is found.
 
     An "unavailable" verdict (dead model / wrong protocol) is not a limit
@@ -775,7 +809,8 @@ def probe_with_fallback(cfg: Config, candidates: list[str],
     """
     if probe_fn is None:
         def probe_fn(model: str, stream: bool):  # noqa: F811
-            return probe_opencode_free(cfg, model=model, stream=stream)
+            return probe_opencode_free(cfg, model=model, stream=stream,
+                                       session_seq=session_seq)
     last: tuple[str, int, str, int, float] = ("unknown", 0, "no model candidates", 0, 0.0)
     saw_unavailable = False
     for model in candidates:
@@ -1272,7 +1307,7 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
     while True:
         (classification, status, snippet, retry_after,
          model_used, used_stream, back_at) = probe_with_fallback(
-            cfg, candidates)
+            cfg, candidates, session_seq=state.probe_session_seq)
         if classification == "quota":
             classification = "limit"
         if classification in ("ok", "limit") and model_used:
@@ -1313,11 +1348,32 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
                      "treated as a limit (hop allowed)")
             classification = "limit"
         if classification in ("limit", "blocked"):
+            canon_now = state.current_canon or state.streak_canon
+            # Session-bound limit: the same reset time reappeared after a
+            # hop. The egress changed but the probe chat did not, so the
+            # chat itself is limited; rotate the session hint and probe
+            # again on this egress instead of burning more IPs.
+            if classification == "limit" and session_bound_limit(
+                    state, back_at, canon_now):
+                state.probe_session_seq += 1
+                state.last_limit_back_at = 0.0
+                state.last_limit_canon = ""
+                log("warn", "probe_session_bound",
+                    note="same reset time on a new egress: probe chat is "
+                         "limited; rotating probe session and re-probing "
+                         "without a hop",
+                    back_at=back_at or None,
+                    probe_session_seq=state.probe_session_seq)
+                save_state(cfg.state_file, state)
+                continue
+            # Remember this reset time per egress for the check above.
+            # The same back_at on the SAME egress is just the daily reset.
+            state.last_limit_back_at = back_at or 0.0
+            state.last_limit_canon = canon_now
             # Dedup the streak per egress: it only grows when a
             # successful hop happened since the last limit verdict, or
             # the egress canon changed. Repeated verdicts on the same
             # egress without a hop do not grow it.
-            canon_now = state.current_canon or state.streak_canon
             if state.spent_streak <= 0:
                 state.spent_streak = 1
             elif state.hop_since_limit or (
@@ -1372,6 +1428,11 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
         old_prefix = prefix64(str(result.get("old_ip", "")))
         record_hop_result(state, ok, now, old_prefix,
                           back_at=back_at or None)
+        # Backfill the egress canon for the first limit when the guard
+        # started without a known egress: the hop result names the old IP.
+        if (ok and old_prefix and state.last_limit_back_at
+                and not state.last_limit_canon):
+            state.last_limit_canon = old_prefix
         if ok and result.get("new_ip"):
             state.current_canon = prefix64(str(result["new_ip"]))
         save_state(cfg.state_file, state)

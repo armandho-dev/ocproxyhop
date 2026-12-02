@@ -148,9 +148,11 @@ Roll back by setting `OC_IMAGE_TAG` to a previous SHA and deploying again.
 - **Tunnel does not come up, or `warp=off`.** The network blocks UDP. Set
   `MASQUE_HTTP2=1`. If the network forces an HTTP proxy, set
   `MASQUE_UPSTREAM_PROXY`.
-- **429 returns after a hop.** The new bucket is already spent. The guard marks
-  the old bucket, looks for another egress, and pauses after repeated failures.
-  The quota usually resets around 01:05 UTC.
+- **429 returns after a hop.** If the reset time is the same on the new egress,
+  the probe chat itself is limited; the guard rotates to a fresh probe chat. If
+  the reset time differs, the new bucket is already spent: the guard marks the
+  old bucket, looks for another egress, and pauses after repeated failures. The
+  quota usually resets around 01:05 UTC.
 - **Free models are missing.** Sync needs `ROUTER_PASSWORD` and outbound access
   to `opencode.ai`. Check the `[opencode-sync]` logs.
 - **Container restarts repeatedly.** Usually 9Router is not healthy yet or the

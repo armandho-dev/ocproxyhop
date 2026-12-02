@@ -380,6 +380,8 @@ func (c *Client) Models(ctx context.Context, key string) ([]string, error) {
 }
 
 // Chat sends a minimal streaming chat completion and returns status + body.
+// The session hint is unique per call: smoke runs are fresh chats, so a
+// previously limited probe chat cannot mask the current egress state.
 func (c *Client) Chat(ctx context.Context, key, model string) (int, string, error) {
 	body := map[string]any{
 		"model":      model,
@@ -389,7 +391,7 @@ func (c *Client) Chat(ctx context.Context, key, model string) (int, string, erro
 	}
 	status, raw, err := c.do(ctx, http.MethodPost, "/v1/chat/completions", body, map[string]string{
 		"Authorization": "Bearer " + key,
-		"x-session-id":  "ocproxyhop-probe",
+		"x-session-id":  fmt.Sprintf("ocproxyhop-smoke-%d", time.Now().UnixNano()),
 	}, false)
 	if err != nil {
 		return 0, "", err

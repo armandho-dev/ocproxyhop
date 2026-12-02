@@ -81,13 +81,16 @@ Hop sequence:
 5. Mark the old bucket burnt, increment the epoch, and save state.
 6. On failure, restore the old config and restart usque.
 
-After a hop the guard probes again in about 15 seconds. If the limit reappears,
-the new bucket is treated as spent and the guard looks for another hop. After
-several consecutive failures it pauses.
+After a hop the guard probes again in about 15 seconds. If the limit reappears
+with the same reset time on a different `/64`, the probe chat itself is treated
+as limited: the guard rotates its session hint and probes the same egress again.
+A different reset time means the new bucket is spent and the guard looks for
+another hop. After several consecutive failures it pauses.
 
 Free quota is counted per egress block: IPv6 per `/64`, IPv4 per address.
-Rotation does not help when every bucket obtained is already spent or the limit
-is tied to a session or fingerprint.
+OpenCode can also bind a limit to a chat, so a chat that hit the limit stays
+limited on every egress; the guard handles that case with a fresh probe chat.
+Rotation does not help when every bucket obtained is already spent.
 
 ## Model and header sync
 

@@ -7,6 +7,7 @@ Run:  python3 -m unittest discover -s tests -v
 
 import os
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "guard"))
@@ -177,6 +178,66 @@ class TestDecideHop(unittest.TestCase):
         st = guard.HopState(failed_hops=15)
         ok, _ = guard.decide_hop("limit", st, self.cfg, now=99_999.0)
         self.assertFalse(ok)
+
+
+class TestProbeSession(unittest.TestCase):
+    def test_session_name_rotates(self):
+        self.assertEqual(guard.probe_session_name(0), "ocproxyhop-probe")
+        self.assertEqual(guard.probe_session_name(3), "ocproxyhop-probe-3")
+
+    def test_session_bound_needs_a_different_egress(self):
+        st = guard.HopState(last_limit_back_at=5000.0,
+                            last_limit_canon="2606:4700:1:2::")
+        self.assertFalse(guard.session_bound_limit(
+            st, 5002.0, "2606:4700:1:2::"))
+        self.assertTrue(guard.session_bound_limit(
+            st, 5002.0, "2606:4700:1:3::"))
+        self.assertFalse(guard.session_bound_limit(st, 0.0,
+                                                   "2606:4700:1:3::"))
+        self.assertFalse(guard.session_bound_limit(st, 5002.0, ""))
+
+    def test_same_back_at_on_new_egress_rotates_probe_session(self):
+        tmp = tempfile.mkdtemp()
+        cfg = guard.Config(router_base="http://9router:20128",
+                           probe_model="oc/x-free",
+                           state_file=os.path.join(tmp, "state.json"))
+        now = 1_764_547_200.0
+        back_at = now + 4000
+        probes = [
+            ("limit", 429, "FreeUsageLimitError", 0, "oc/x-free", False,
+             back_at),
+            ("limit", 429, "FreeUsageLimitError", 0, "oc/x-free", False,
+             back_at),
+            ("ok", 200, "{}", 0, "oc/x-free", False, 0.0),
+        ]
+        sessions = []
+
+        def fake_probe(_cfg, _candidates, probe_fn=None, session_seq=0):
+            sessions.append(session_seq)
+            return probes.pop(0)
+
+        hops = []
+
+        def fake_hop(_cfg, payload=None):
+            hops.append(payload)
+            return True, {"ok": True, "old_ip": "2a09:bac5:3a23::1",
+                          "new_ip": "2a09:bac5:3a27::1"}
+
+        state = guard.HopState()
+        orig = (guard.probe_with_fallback, guard.request_hop,
+                guard.fetch_free_models)
+        guard.probe_with_fallback = fake_probe
+        guard.request_hop = fake_hop
+        guard.fetch_free_models = lambda _cfg: []
+        try:
+            res = guard.probe_cycle(cfg, state, now=now)
+        finally:
+            (guard.probe_with_fallback, guard.request_hop,
+             guard.fetch_free_models) = orig
+        self.assertEqual(res["classification"], "ok")
+        self.assertEqual(len(hops), 1)
+        self.assertEqual(sessions, [0, 0, 1])
+        self.assertEqual(state.probe_session_seq, 1)
 
 
 class TestRecordHop(unittest.TestCase):
