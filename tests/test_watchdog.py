@@ -225,6 +225,7 @@ class TestRotateStrategyAndLogs(unittest.TestCase):
         self.state.last_probe_end_at = 1000.0
         self.assertTrue(guard.logs_poll_cycle(
             self.cfg, self.state, admin=LogsAdmin(), now=2100.0))
+        self.assertEqual(self.state.logs_poll_ok_at, 2100.0)
         # The same id does not trigger again.
         self.assertFalse(guard.logs_poll_cycle(
             self.cfg, self.state, admin=LogsAdmin(), now=2200.0))

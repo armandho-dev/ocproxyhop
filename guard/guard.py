@@ -360,6 +360,7 @@ class HopState:
     last_watchdog_at: float = 0.0
     seen_error_ids: list = field(default_factory=list)
     last_probe_end_at: float = 0.0
+    logs_poll_ok_at: float = 0.0
     # Streak dedup per egress (hop_since_limit: a successful hop since the
     # last limit verdict) and the last user error model from logs.
     hop_since_limit: bool = False
@@ -416,6 +417,7 @@ class HopState:
             "last_watchdog_at": self.last_watchdog_at,
             "seen_error_ids": self.seen_error_ids[-50:],
             "last_probe_end_at": self.last_probe_end_at,
+            "logs_poll_ok_at": self.logs_poll_ok_at,
             "hop_since_limit": self.hop_since_limit,
             "last_limit_at": self.last_limit_at,
             "streak_canon": self.streak_canon,
@@ -452,6 +454,7 @@ class HopState:
             last_watchdog_at=float(d.get("last_watchdog_at", 0.0)),
             seen_error_ids=[str(x) for x in (d.get("seen_error_ids") or [])][-50:],
             last_probe_end_at=float(d.get("last_probe_end_at", 0.0)),
+            logs_poll_ok_at=float(d.get("logs_poll_ok_at", 0.0)),
             hop_since_limit=bool(d.get("hop_since_limit", False)),
             last_limit_at=float(d.get("last_limit_at", 0.0)),
             streak_canon=str(d.get("streak_canon", "")),
@@ -1186,6 +1189,14 @@ def logs_poll_cycle(cfg: Config, state: HopState, admin=None,
             log("warn", "logs_poll_failed", http_status=status)
             return False
         details = data.get("details") or []
+        if not state.logs_poll_ok_at:
+            # One startup line proves the poll can log in and read the
+            # dashboard API. Without it, a silent poll is indistinguishable
+            # from a working poll that has no new errors.
+            log("info", "logs_poll_ready", details=len(details),
+                note="request-details is readable; a new user error triggers "
+                     "a reroll")
+            state.logs_poll_ok_at = now
         seen = set(state.seen_error_ids)
         trigger = False
         newest_model = ""
