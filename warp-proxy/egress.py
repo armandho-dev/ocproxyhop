@@ -57,6 +57,9 @@ CURL_BIN = os.environ.get("CURL_BIN", "curl")
 MASQUE_SOCKS_PORT = int(os.environ.get("MASQUE_SOCKS_PORT", "40000"))
 TRACE_URL = os.environ.get(
     "TRACE_URL", "https://cloudflare.com/cdn-cgi/trace")
+# The origin the proxy exists for. Used to reject a hop whose tunnel works
+# for Cloudflare but cannot carry the user's actual request.
+TARGET_URL = os.environ.get("TARGET_URL", "https://opencode.ai/")
 RESET_HOUR_UTC = 1
 RESET_MINUTE_UTC = 5
 
@@ -399,6 +402,30 @@ def register_masque(config_path: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def verify_target_curl(port: int | None = None,
+                       timeout_s: int = 12) -> dict:
+    """Check the actual OpenCode origin through a SOCKS egress.
+
+    The trace URL proves WARP is up; it does not prove this egress can reach
+    the target the user needs. Any HTTP response counts, including 403/429:
+    those still prove the tunnel reached opencode.ai. A CONNECT or TLS
+    failure does not.
+    """
+    port = MASQUE_SOCKS_PORT if port is None else port
+    try:
+        proc = subprocess.run(
+            [CURL_BIN, "-sS", "--socks5-hostname",
+             f"127.0.0.1:{port}", "--max-time", str(timeout_s),
+             "-o", os.devnull, "-I", TARGET_URL],
+            capture_output=True, text=True, timeout=timeout_s + 3)
+        if proc.returncode != 0:
+            return {"ok": False,
+                    "error": (proc.stderr or "").strip()[:200]}
+        return {"ok": True, "error": ""}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:200]}
+
+
 def verify_egress_curl(port: int | None = None,
                        timeout_s: int = 10) -> dict:
     port = MASQUE_SOCKS_PORT if port is None else port
@@ -658,7 +685,10 @@ def masque_hop(state: dict | None = None, back_at: float = 0.0,
             after = _start_and_wait(35)
             new_ip = str(after.get("ip", ""))
             new_canon = canon_egress(new_ip)
+            target = (verify_target_curl() if after.get("ok")
+                      else {"ok": False, "error": "tunnel not up"})
             if (after.get("ok") and after.get("warp") in ("on", "plus")
+                    and target.get("ok")
                     and new_ip and (not old_canon or new_canon != old_canon)
                     and not is_burnt(state, new_ip, now)):
                 if old_canon:
@@ -680,6 +710,7 @@ def masque_hop(state: dict | None = None, back_at: float = 0.0,
             last_error = (
                 f"new egress did not pass verification "
                 f"(warp={after.get('warp')!r} ip={new_ip!r} "
+                f"target={target.get('error') or 'ok'} "
                 f"burnt={is_burnt(state, new_ip, now)})")
             if attempt < max_register_tries:
                 continue

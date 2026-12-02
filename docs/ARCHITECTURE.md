@@ -80,18 +80,26 @@ Main classifications:
 | `limit` / `quota` | 429, `FreeUsageLimitError`, quota | hop |
 | `rate` | generic 429 | wait, probe again |
 | `proxy` | Strict Proxy failure | hop, inspect the pool |
+| `hang` | no HTTP response, but 9Router health is OK | hop |
 | `gate` | `FreeTierError` | do not hop |
 | `unavailable` | model is down | try another free model |
 | `auth` | 401/403 | do not hop |
-| `upstream` | 5xx/timeout | back off |
+| `upstream` | 5xx without proxy/limit markers | back off |
+
+A probe with no HTTP response is a hung egress, not a retryable upstream
+error: 9Router's impersonating client can stall for its full 120 s timeout while
+the pool test still passes. The guard cuts the probe at `PROBE_TIMEOUT_S`
+(75 s) and treats it as `hang` only when `/api/health` still answers; a router
+that is actually down stays `upstream` and never causes a hop.
 
 Hop sequence:
 
 1. Back up the usque config and record the old IP.
 2. Register a new identity into a staging config.
 3. Install the config, restart usque, and verify through SOCKS.
-4. Success requires `warp=on`, a different `/64`, and a bucket that is not
-   marked burnt.
+4. Success requires `warp=on`, a different `/64`, a bucket that is not marked
+   burnt, and an HTTP response from `https://opencode.ai/` through the same
+   SOCKS egress (any status counts; a CONNECT failure does not).
 5. Mark the old bucket burnt, increment the epoch, and save state.
 6. On failure, restore the old config and restart usque.
 

@@ -10,6 +10,7 @@ cd "$(dirname "$0")/.."
 MODE="${1:-host}"
 CONTAINER="${OC_PROXYHOP_CONTAINER:-ocproxyhop}"
 TRACE_URL="${TRACE_URL:-https://cloudflare.com/cdn-cgi/trace}"
+TARGET_URL="${TARGET_URL:-https://opencode.ai/}"
 
 verdict() { echo ""; echo "== RESULT: $* =="; }
 
@@ -71,6 +72,15 @@ if [ "$MODE" = "docker" ]; then
   echo "$TRACE" | grep -E '^(ip|warp|colo)=' || echo "(front proxy returned no egress)"
 
   echo ""
+  echo "== opencode.ai through the front proxy =="
+  TARGET_CODE=$(docker exec "$CONTAINER" sh -c \
+    'curl -sS -o /dev/null -w "%{http_code}" -x http://127.0.0.1:1080 \
+       -U "${PROXY_USER:-ocproxyhop}:${PROXY_PASS:-$(cat /var/lib/ocproxyhop/proxy-pass 2>/dev/null)}" \
+       --max-time 25 "$0"' "$TARGET_URL" 2>/dev/null || echo '000')
+  echo "HTTP $TARGET_CODE"
+  [ "$TARGET_CODE" = "000" ] && echo "(opencode.ai CONNECT failed)"
+
+  echo ""
   echo "== usque process =="
   docker exec "$CONTAINER" sh -c \
     'ps -o pid,etime,args 2>/dev/null | grep "[u]sque" || echo "(usque is not running)"'
@@ -97,8 +107,10 @@ except Exception as e:
   echo "$UDP_OUT"
   echo ""
 
-  if echo "$TRACE" | grep -q '^warp=on$'; then
-    verdict "WARP MASQUE egress is healthy (warp=on)."
+  if echo "$TRACE" | grep -q '^warp=on$' && [ "$TARGET_CODE" != "000" ]; then
+    verdict "WARP MASQUE egress is healthy and opencode.ai is reachable (HTTP $TARGET_CODE)."
+  elif echo "$TRACE" | grep -q '^warp=on$'; then
+    verdict "WARP answers the trace URL, but opencode.ai CONNECT failed. Check the front proxy CONNECT log; set MASQUE_HTTP2=1 and redeploy, then retry."
   elif echo "$UDP_OUT" | grep -q 'UDP-DNS-FAILED'; then
     verdict "Outbound UDP appears blocked. Set MASQUE_HTTP2=1 (TCP/443), or MASQUE_UPSTREAM_PROXY if the network requires an HTTP proxy."
   elif [ -z "$TRACE" ]; then
@@ -127,13 +139,27 @@ else
   echo "$TRACE" | grep -E '^(ip|warp|colo)=' || echo "(front proxy did not respond from the host)"
 
   echo ""
+  echo "== opencode.ai through the front proxy =="
+  if [ -n "$PASS" ]; then
+    TARGET_CODE=$(curl -sS -o /dev/null -w '%{http_code}' -x "$PROXY" -U "$USER:$PASS" \
+      --max-time 25 "$TARGET_URL" 2>/dev/null || echo '000')
+  else
+    TARGET_CODE=$(curl -sS -o /dev/null -w '%{http_code}' -x "$PROXY" -U "$USER:" \
+      --max-time 25 "$TARGET_URL" 2>/dev/null || echo '000')
+  fi
+  echo "HTTP $TARGET_CODE"
+  [ "$TARGET_CODE" = "000" ] && echo "(opencode.ai CONNECT failed)"
+
+  echo ""
   echo "== outbound UDP test (DNS from the host) =="
   UDP_OUT=$(udp_dns_test || true)
   echo "$UDP_OUT"
   echo ""
 
-  if echo "$TRACE" | grep -q '^warp=on$'; then
-    verdict "WARP MASQUE egress is healthy (warp=on)."
+  if echo "$TRACE" | grep -q '^warp=on$' && [ "$TARGET_CODE" != "000" ]; then
+    verdict "WARP MASQUE egress is healthy and opencode.ai is reachable (HTTP $TARGET_CODE)."
+  elif echo "$TRACE" | grep -q '^warp=on$'; then
+    verdict "WARP answers the trace URL, but opencode.ai CONNECT failed. Check the front proxy CONNECT log; set MASQUE_HTTP2=1 and redeploy, then retry."
   elif echo "$UDP_OUT" | grep -q 'UDP-DNS-FAILED'; then
     verdict "Outbound UDP appears blocked. Set MASQUE_HTTP2=1 (TCP/443), or MASQUE_UPSTREAM_PROXY. For container checks: ./scripts/diagnose-egress.sh docker"
   elif [ -z "$TRACE" ]; then

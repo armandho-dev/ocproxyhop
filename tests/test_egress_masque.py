@@ -35,6 +35,7 @@ class MasqueBase(unittest.TestCase):
             "start_masque": egress.start_masque,
             "_start_and_wait": egress._start_and_wait,
             "verify_egress_curl": egress.verify_egress_curl,
+            "verify_target_curl": egress.verify_target_curl,
             "masque_running": egress.masque_running,
         }
         egress.MASQUE_DIR = self.tmp
@@ -50,6 +51,8 @@ class MasqueBase(unittest.TestCase):
         egress.masque_running = lambda: True
         egress.verify_egress_curl = lambda *a, **kw: {
             "ok": True, "ip": "2606:4700:110:82ea::9", "warp": "on"}
+        egress.verify_target_curl = lambda *a, **kw: {
+            "ok": True, "error": ""}
         self.state = egress.load_state(now=time.time())
 
     def tearDown(self):
@@ -207,6 +210,18 @@ class TestMasqueHop(MasqueBase):
         self.assertTrue(egress.is_burnt(self.state,
                                         "2606:4700:110:82ea::1",
                                         now=1796148000.0))
+
+    def test_hop_rejects_egress_that_cannot_reach_target(self):
+        egress.register_masque = self.fake_register("2606:4700:110:8173::1")
+        egress.verify_target_curl = lambda *a, **kw: {
+            "ok": False, "error": "CONNECT failed"}
+        self.fake_start(*[{"ok": True, "ip": "2606:4700:110:8173::9",
+                           "warp": "on"}] * 4)
+        res = egress.masque_hop(self.state, now=1796148000.0)
+        self.assertFalse(res["ok"])
+        self.assertIn("CONNECT failed", res.get("error", ""))
+        self.assertFalse(egress.is_burnt(
+            self.state, "2606:4700:110:82ea::1", now=1796148000.0))
 
     def test_hop_same_64_retries_registration(self):
         calls = []

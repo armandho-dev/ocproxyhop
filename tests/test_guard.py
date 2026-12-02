@@ -158,6 +158,10 @@ class TestDecideHop(unittest.TestCase):
         ok, _ = guard.decide_hop("proxy", guard.HopState(), self.cfg, now=10_000.0)
         self.assertTrue(ok)
 
+    def test_hop_on_hang(self):
+        ok, _ = guard.decide_hop("hang", guard.HopState(), self.cfg, now=10_000.0)
+        self.assertTrue(ok)
+
     def test_cooldown_blocks(self):
         st = guard.HopState(last_hop_at=10_000.0)
         ok, reason = guard.decide_hop("limit", st, self.cfg, now=10_030.0)
@@ -263,6 +267,88 @@ class TestProbeSession(unittest.TestCase):
              guard.log) = orig
         self.assertEqual(res["classification"], "ok")
         self.assertIn("probe_ok", events)
+
+    def test_probe_timeout_rerolls_hung_egress(self):
+        tmp = tempfile.mkdtemp()
+        cfg = guard.Config(router_base="http://9router:20128",
+                           probe_model="oc/x-free",
+                           state_file=os.path.join(tmp, "state.json"))
+        now = 1_764_547_200.0
+        events = []
+        hops = []
+        results = [
+            ("upstream", 0, "", 0, "", False, 0.0),
+            ("ok", 200, "{}", 0, "oc/x-free", False, 0.0),
+        ]
+
+        def fake_probe(*_args, **_kwargs):
+            return results.pop(0)
+
+        def fake_hop(_cfg, payload=None):
+            hops.append(payload)
+            return True, {"ok": True, "old_ip": "2a09:bac5:3a23::1",
+                          "new_ip": "2a09:bac5:3a27::1"}
+
+        state = guard.HopState()
+        orig = (guard.probe_with_fallback, guard.request_hop,
+                guard.fetch_free_models, guard.check_health, guard.log)
+        guard.probe_with_fallback = fake_probe
+        guard.request_hop = fake_hop
+        guard.fetch_free_models = lambda _cfg: []
+        guard.check_health = lambda _cfg: True
+        guard.log = lambda _level, event, **kw: events.append((event, kw))
+        try:
+            res = guard.probe_cycle(cfg, state, now=now)
+        finally:
+            (guard.probe_with_fallback, guard.request_hop,
+             guard.fetch_free_models, guard.check_health,
+             guard.log) = orig
+
+        self.assertEqual(res["classification"], "ok")
+        self.assertTrue(res["hopped"])
+        self.assertTrue(res["hop_ok"])
+        self.assertEqual(len(hops), 1)
+        self.assertEqual(hops[0]["reason"], "hang")
+        names = [e for e, _ in events]
+        self.assertIn("hop_result", names)
+        verdicts = [kw for e, kw in events if e == "probe"]
+        self.assertEqual(verdicts[0]["classification"], "hang")
+
+    def test_probe_timeout_with_router_down_does_not_hop(self):
+        tmp = tempfile.mkdtemp()
+        cfg = guard.Config(router_base="http://9router:20128",
+                           probe_model="oc/x-free",
+                           state_file=os.path.join(tmp, "state.json"))
+        now = 1_764_547_200.0
+        events = []
+        hops = []
+
+        def fake_probe(*_args, **_kwargs):
+            return ("upstream", 0, "", 0, "", False, 0.0)
+
+        def fake_hop(_cfg, payload=None):
+            hops.append(payload)
+            return True, {}
+
+        state = guard.HopState()
+        orig = (guard.probe_with_fallback, guard.request_hop,
+                guard.fetch_free_models, guard.check_health, guard.log)
+        guard.probe_with_fallback = fake_probe
+        guard.request_hop = fake_hop
+        guard.fetch_free_models = lambda _cfg: []
+        guard.check_health = lambda _cfg: False
+        guard.log = lambda _level, event, **kw: events.append((event, kw))
+        try:
+            res = guard.probe_cycle(cfg, state, now=now)
+        finally:
+            (guard.probe_with_fallback, guard.request_hop,
+             guard.fetch_free_models, guard.check_health,
+             guard.log) = orig
+
+        self.assertEqual(res["classification"], "upstream")
+        self.assertFalse(res["hopped"])
+        self.assertEqual(hops, [])
+        self.assertIn("probe_upstream_error", [e for e, _ in events])
 
     def test_user_wall_rerolls_before_probing(self):
         tmp = tempfile.mkdtemp()

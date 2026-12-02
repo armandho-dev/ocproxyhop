@@ -63,9 +63,10 @@ class Config:
     probe_model: str = ""
     probe_enabled: bool = True
     probe_interval_s: int = 600
-    # A probe through a hung proxy can take ~70s in 9Router/wreq-js;
-    # 120s leaves room for a proxy/limit verdict instead of a local timeout.
-    probe_timeout_s: int = 120
+    # 9Router's impersonating client gives up at 120s. The guard must
+    # classify a hung egress before that, while the user is still waiting.
+    # A working 8-token probe answers in seconds.
+    probe_timeout_s: int = 75
     hop_url: str = "http://127.0.0.1:18080/hop"
     hop_token: str = ""
     hop_timeout_s: int = 480
@@ -494,8 +495,9 @@ def decide_hop(classification: str, state: HopState, cfg: Config, now: float) ->
     """
     if classification == "quota":
         classification = "limit"
-    if classification not in ("limit", "proxy", "blocked"):
-        return False, f"classification={classification}, not limit/proxy/blocked"
+    if classification not in ("limit", "proxy", "blocked", "hang"):
+        return False, (f"classification={classification}, "
+                       "not limit/proxy/blocked/hang")
     # Reset latch: an expired pause clears the counters and allows one
     # trial hop. Without this, failed_hops>=15 would lock hopping forever
     # while egress is spent (a probe never returns ok to reset the latch).
@@ -1440,6 +1442,14 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
         (classification, status, snippet, retry_after,
          model_used, used_stream, back_at) = probe_with_fallback(
             cfg, candidates, session_seq=state.probe_session_seq)
+        if classification == "upstream" and status == 0 and not snippet.strip():
+            # No HTTP response at all. 9Router's impersonating client can
+            # stall on a half-dead tunnel while the egress still answers the
+            # pool test; that egress is useless to the user. A reachable
+            # 9Router that never answered is a hung egress, not a generic
+            # upstream error, and a hop is the only recovery.
+            if check_health(cfg):
+                classification = "hang"
         if classification == "quota":
             classification = "limit"
         if classification in ("ok", "limit") and model_used:
@@ -1511,7 +1521,7 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
                 note="rate persisted after wait+reprobe; "
                      "treated as a limit (hop allowed)")
             classification = "limit"
-        if classification in ("limit", "blocked"):
+        if classification in ("limit", "blocked", "hang"):
             canon_now = state.current_canon or state.streak_canon
             # Session-bound limit: the same reset time reappeared after a
             # hop. The egress changed but the probe chat did not, so the
@@ -1535,8 +1545,8 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
             state.last_limit_back_at = back_at or 0.0
             state.last_limit_canon = canon_now
             # Dedup the streak per egress: it only grows when a
-            # successful hop happened since the last limit verdict, or
-            # the egress canon changed. Repeated verdicts on the same
+            # successful hop happened since the last limit/hang verdict,
+            # or the egress canon changed. Repeated verdicts on the same
             # egress without a hop do not grow it.
             if state.spent_streak <= 0:
                 state.spent_streak = 1
@@ -1553,7 +1563,7 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
             spent_streak=state.spent_streak, model=model_used, stream=used_stream,
             candidates=candidates, hunt_hops=hunt_hops)
         next_delay = max(cfg.probe_interval_s, retry_after)
-        if classification not in ("limit", "proxy", "blocked"):
+        if classification not in ("limit", "proxy", "blocked", "hang"):
             break
         # Wait-for-back: an egress whose quota returns shortly is waited
         # for and re-probed, not abandoned.
@@ -1563,10 +1573,10 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
                 note="egress quota returns soon; wait and probe again without hopping")
             save_state(cfg.state_file, state)
             break
-        if classification == "limit" and state.spent_streak >= cfg.max_failed_hops:
+        if classification in ("limit", "hang") and state.spent_streak >= cfg.max_failed_hops:
             state.pause_until = now + cfg.backoff_s
             log("error", "spent_pause",
-                note=f"{state.spent_streak} spent egresses in a row; pausing {cfg.backoff_s}s "
+                note=f"{state.spent_streak} spent/hung egresses in a row; pausing {cfg.backoff_s}s "
                      "before the next hunt")
         allowed, reason = decide_hop(classification, state, cfg, now)
         if not allowed:
@@ -1637,6 +1647,12 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
             note="FreeTierError/OpenCode gate rejected the request shape; "
                  "IP rotation cannot fix this - check the 9Router/executor version",
             body=snippet[:200])
+    elif classification == "hang":
+        log("warn", "probe_hang", http_status=status,
+            note="the probe got no HTTP response from a reachable 9Router; "
+                 "the egress tunnel is hung. The next allowed hop rerolls it. "
+                 "If this repeats while the trace URL stays healthy, "
+                 "set MASQUE_HTTP2=1.")
     elif classification == "upstream":
         log("warn", "probe_upstream_error", http_status=status)
     elif classification == "unavailable":

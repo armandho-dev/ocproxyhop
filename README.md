@@ -92,11 +92,13 @@ Every variable is listed in `.env.example`. The ones changed most often:
 | `PROXY_PUBLISH_ADDR` / `PROXY_PUBLISH_PORT` | `0.0.0.0` / `1080` | Host fallback for the front proxy |
 | `FRONT_GRACE_S` | `45` | Hold new CONNECTs during hop/repair; `0` = disabled |
 | `MASQUE_HTTP2` | empty | `1` = MASQUE over TCP/443 |
+| `TARGET_URL` | `https://opencode.ai/` | A hop must get an HTTP response from this URL through the new egress |
 | `MASQUE_UPSTREAM_PROXY` | empty | `http://host:port` for networks with a forced HTTP proxy |
 | `MASQUE_INSECURE` | empty | `1` = disable TLS pinning; trusted networks only |
 | `OPENCODE_SYNC_ENABLED` | `true` | Sync free models and header |
 | `OPENCODE_SYNC_INTERVAL_S` | `21600` | Sync interval; minimum effective 5 minutes |
 | `PROBE_INTERVAL_S` / `PROBE_DAILY_BUDGET` | `600` / `40` | Guard probe interval and UTC daily budget |
+| `PROBE_TIMEOUT_S` | `75` | A probe with no answer in this many seconds is a hung egress and hops |
 | `USER_WALL_DETECTION` | `true` | Autosetup enables 9Router request-details observability so user `429`s are visible |
 | `USER_WALL_MIN_GAP_S` / `USER_WALL_RECENT_S` | `12` / `120` | Reroll debounce and how recent a user error must be |
 | `LOGS_POLL_INTERVAL_S` | `10` | Request-details poll interval |
@@ -155,6 +157,10 @@ Roll back by setting `OC_IMAGE_TAG` to a previous SHA and deploying again.
 - **Tunnel does not come up, or `warp=off`.** The network blocks UDP. Set
   `MASQUE_HTTP2=1`. If the network forces an HTTP proxy, set
   `MASQUE_UPSTREAM_PROXY`.
+- **`probe_hang` repeats while the trace URL is healthy.** The UDP path to
+  WARP is up but the target tunnel stalls. Set `MASQUE_HTTP2=1` (TCP/443) and
+  redeploy. The diagnostics print the trace and an `opencode.ai` request
+  through the same front proxy so the two paths can be compared.
 - **429 returns after a hop.** A user `429` rerolls first and then probes the new
   egress, so a successful probe means the new address works. Retry the request;
   if the same chat stays limited, start a new chat or switch free model. If the

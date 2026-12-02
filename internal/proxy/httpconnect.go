@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"strconv"
 	"strings"
@@ -41,6 +42,7 @@ func (f *Front) handleHTTPConnect(conn net.Conn, br *bufio.Reader) {
 		}
 		upstream, err := f.connectUpstream(host, port)
 		if err != nil {
+			log.Printf("[front] CONNECT %s:%d failed: %v", host, port, err)
 			writeHTTPStatus(conn, 502, "Bad Gateway")
 			return
 		}
