@@ -100,13 +100,22 @@ class Config:
     watchdog_interval_s: int = 300
     # Polling 9Router request-details as a fast probe trigger. A new user
     # error record triggers an immediate hop and then a probe. The API
-    # redacts error bodies, so the poll is only a trigger.
+    # redacts error bodies, so the poll is only a trigger. 9Router leaves
+    # request-details observability off by default; autosetup enables it.
     logs_poll_enabled: bool = True
-    logs_poll_interval_s: int = 20
+    logs_poll_interval_s: int = 10
+    # Ignore old error rows when the guard starts with an empty seen list.
+    # Only a wall this fresh can still be the user's current failure.
+    user_wall_recent_s: int = 120
     # A user 429 rerolls first (openhop-style) instead of probing an
     # egress that already told the user "limit". This gap only debounces
     # several error records from the same request.
     user_wall_min_gap_s: int = 12
+    # Autosetup state: smoke_verdict=limit means the freshly tested egress
+    # is already spent. The guard rerolls before its first probe, even when
+    # the daily probe budget is exhausted.
+    autosetup_state_file: str = ""
+    startup_smoke_max_age_s: int = 900
     router_password: str = ""     # dashboard password (INITIAL_PASSWORD)
     pool_name: str = "ocproxyhop"
     expected_proxy_url: str = ""  # http://user:pass@ocproxyhop:1080
@@ -146,8 +155,12 @@ class Config:
             watchdog_interval_s=_int("WATCHDOG_INTERVAL_S", cls.watchdog_interval_s),
             logs_poll_enabled=os.environ.get("LOGS_POLL_ENABLED", "true").lower() != "false",
             logs_poll_interval_s=_int("LOGS_POLL_INTERVAL_S", cls.logs_poll_interval_s),
+            user_wall_recent_s=_int("USER_WALL_RECENT_S", cls.user_wall_recent_s),
             user_wall_min_gap_s=_int("USER_WALL_MIN_GAP_S",
                                      cls.user_wall_min_gap_s),
+            autosetup_state_file=os.environ.get("AUTOSETUP_STATE_FILE", ""),
+            startup_smoke_max_age_s=_int("STARTUP_SMOKE_MAX_AGE_S",
+                                         cls.startup_smoke_max_age_s),
             router_password=os.environ.get("ROUTER_PASSWORD", ""),
             pool_name=os.environ.get("POOL_NAME", cls.pool_name),
             expected_proxy_url=os.environ.get("EXPECTED_PROXY_URL", ""),
@@ -1173,6 +1186,7 @@ def logs_poll_cycle(cfg: Config, state: HopState, admin=None,
         details = data.get("details") or []
         seen = set(state.seen_error_ids)
         trigger = False
+        newest_model = ""
         for rec in details:
             if not isinstance(rec, dict):
                 continue
@@ -1181,20 +1195,25 @@ def logs_poll_cycle(cfg: Config, state: HopState, admin=None,
                 continue
             seen.add(rid)
             ts = _parse_detail_ts(rec.get("timestamp"))
+            # Only a fresh error can still be the user's current wall.
+            # Without this, a first start (empty seen list) would replay
+            # stale rows from earlier in the day and hop for nothing.
+            if not ts or now - ts > cfg.user_wall_recent_s:
+                continue
             # Errors during the guard's own probe window (or its flush)
             # are not new user signals.
             if ts and state.last_probe_end_at and ts <= state.last_probe_end_at + 5:
                 continue
             trigger = True
-            # Pass the user's walled model to the probe (probe uses the
-            # model the user was waiting on): another model's verdict can
-            # be wrong in both directions when quota is model-bound.
-            if str(rec.get("model", "")).strip():
-                state.last_user_error_model = str(rec.get("model", "")).strip()
+            # Details are newest first: keep the model of the newest error.
+            if not newest_model:
+                newest_model = str(rec.get("model", "")).strip()
             log("warn", "logs_user_error_detected", detail_id=rid,
                 model=str(rec.get("model", "")), ts=ts or None,
                 note="new OpenCode Free error in request-details; "
                      "rerolling the egress before the probe")
+        if newest_model:
+            state.last_user_error_model = newest_model
         state.seen_error_ids = list(seen)[-50:]
         save_state(cfg.state_file, state)
         return trigger
@@ -1258,46 +1277,59 @@ def log(level: str, event: str, **kw) -> None:
 
 
 def _reroll_for_user_wall(cfg: Config, state: HopState,
-                          now: float) -> tuple[bool, dict] | None:
-    """Hop before probing when a user request already hit the free limit.
+                          now: float, *, source: str = "user",
+                          enforce_gap: bool = True
+                          ) -> tuple[bool, dict] | None:
+    """Hop before probing when a request already hit the free limit.
 
     Probing the current egress first answers the wrong question: the egress
     can be healthy while the user's request is already blocked. openhop
     rerolls on the limit and verifies the new address afterwards; the guard
     does the same. Returns (ok, result), or None when the reroll is debounced.
+
+    source="smoke" is the autosetup smoke verdict: the egress was already
+    spent before the guard started, so the 12 s debounce must not keep it.
     """
-    if state.last_hop_at and now - state.last_hop_at < cfg.user_wall_min_gap_s:
-        log("warn", "user_wall_hop_skipped", reason="recent_hop",
+    is_smoke = source == "smoke"
+    prefix = "startup_smoke" if is_smoke else "user_wall"
+    reason = "startup_smoke" if is_smoke else "user_wall"
+    user_model = state.last_user_error_model or None
+    if (enforce_gap and state.last_hop_at
+            and now - state.last_hop_at < cfg.user_wall_min_gap_s):
+        log("warn", f"{prefix}_hop_skipped", reason="recent_hop",
             since_hop_s=int(now - state.last_hop_at),
-            user_model=state.last_user_error_model or None,
+            user_model=user_model,
             note="a hop just ran; probing the current egress instead of "
                  "burning another identity")
         return None
     if state.last_failure_at and now - state.last_failure_at < cfg.backoff_s:
-        log("warn", "user_wall_hop_skipped", reason="hop_backoff",
+        log("warn", f"{prefix}_hop_skipped", reason="hop_backoff",
             backoff_left_s=int(cfg.backoff_s - (now - state.last_failure_at)),
-            user_model=state.last_user_error_model or None,
+            user_model=user_model,
             note="the last hop failed; probing the current egress while the "
                  "hop endpoint backs off")
         return None
     if state.pause_until and now < state.pause_until:
-        log("warn", "user_wall_hop_skipped", reason="pause",
+        log("warn", f"{prefix}_hop_skipped", reason="pause",
             pause_left_s=int(state.pause_until - now),
-            user_model=state.last_user_error_model or None,
+            user_model=user_model,
             note="the egress hunt is paused after repeated spent addresses; "
                  "probing the current egress")
         return None
     if state.failed_hops >= cfg.max_failed_hops:
-        log("warn", "user_wall_hop_skipped", reason="failed_hop_cap",
+        log("warn", f"{prefix}_hop_skipped", reason="failed_hop_cap",
             failed_hops=state.failed_hops,
-            user_model=state.last_user_error_model or None,
+            user_model=user_model,
             note="the failed-hop cap is reached; probing the current egress")
         return None
-    log("warn", "user_wall_reroll", reason="user_error",
-        user_model=state.last_user_error_model or None,
-        note="a user request failed; getting a new egress before probing")
+    log("warn", f"{prefix}_reroll",
+        reason="smoke_limit" if is_smoke else "user_error",
+        user_model=user_model,
+        note=("the startup smoke hit the free limit; getting a new egress "
+              "before probing" if is_smoke else
+              "a user request failed; getting a new egress before probing"))
     ok, result = request_hop(cfg, {
-        "reason": "user_wall",
+        "reason": reason,
         "spent_streak": state.spent_streak})
     old_prefix = prefix64(str(result.get("old_ip", "")))
     record_hop_result(state, ok, now, old_prefix)
@@ -1307,7 +1339,7 @@ def _reroll_for_user_wall(cfg: Config, state: HopState,
     log("info" if ok else "error", "hop_result", ok=ok,
         provider=result.get("provider"), old_ip=result.get("old_ip"),
         new_ip=result.get("new_ip"), failed_hops=state.failed_hops,
-        hunt_hops=1, reason="user_wall")
+        hunt_hops=1, reason=reason)
     return ok, result
 
 
@@ -1322,8 +1354,10 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
     is not spent quickly) instead of the full interval.
     trigger="logs" (a user wall from request-details) rerolls first, then
     probes the new egress; it is exempt from the probe budget.
-    trigger="periodic" counts against it. user_model (the last user error
-    model) is placed at the front of the candidates.
+    trigger="smoke" (autosetup's smoke got a free-limit verdict) does the
+    same without the 12 s user-wall debounce. trigger="periodic" counts
+    against the budget. user_model (the last user error model) is placed
+    at the front of the candidates.
     """
     real_clock = now is None
     now = time.time() if now is None else now
@@ -1338,10 +1372,12 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
                  "probe skipped")
         hopped = False
         hop_ok: bool | None = None
-        if trigger == "logs":
-            # A user wall is still actionable without a probe model: reroll
+        if trigger in ("logs", "smoke"):
+            # A limit is still actionable without a probe model: reroll
             # now, verify on the next cycle when the catalog is readable.
-            pre = _reroll_for_user_wall(cfg, state, now)
+            pre = _reroll_for_user_wall(
+                cfg, state, now, source="smoke" if trigger == "smoke" else "user",
+                enforce_gap=trigger != "smoke")
             if pre is not None:
                 hop_ok = pre[0]
                 hopped = True
@@ -1350,8 +1386,9 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
                 "next_delay_s": (cfg.reprobe_after_hop_s if hopped
                                  else cfg.probe_interval_s),
                 "last_working_model": last_working_model}
-    # Probe budget: only idle periodic cycles count; log-triggered cycles
-    # (a real user wall) are never blocked by the budget.
+    # Probe budget: only idle periodic cycles count; log/smoke-triggered
+    # cycles (a real user wall or an already-spent startup smoke) are never
+    # blocked by the budget.
     budget_ok, budget_reason = probe_budget_ok(cfg, state, now, kind=trigger)
     if not budget_ok:
         log("warn", "probe_budget_exhausted", note=budget_reason,
@@ -1381,9 +1418,12 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
     # A user error is the one signal that this egress is not serving the
     # user right now. openhop rerolls first and verifies with its own chat
     # afterwards; probing an egress that already failed the user's request
-    # only delays the reroll.
-    if trigger == "logs":
-        pre = _reroll_for_user_wall(cfg, state, now)
+    # only delays the reroll. The autosetup smoke is the same signal one
+    # step earlier: the egress was already spent before the guard started.
+    if trigger in ("logs", "smoke"):
+        pre = _reroll_for_user_wall(
+            cfg, state, now, source="smoke" if trigger == "smoke" else "user",
+            enforce_gap=trigger != "smoke")
         if pre is not None:
             ok, _result = pre
             hopped = True
@@ -1439,6 +1479,13 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
                     rerolled=user_wall_hopped,
                     user_model=state.last_user_error_model or None,
                     probe_model=model_used, note=note)
+            elif trigger == "smoke":
+                log("warn", "startup_smoke_egress_ok",
+                    rerolled=user_wall_hopped,
+                    probe_model=model_used,
+                    note=("the autosetup smoke hit the free limit and the "
+                          "guard rerolled; this egress answered the probe. "
+                          "Retry the request."))
             break
         state.ok_streak = 0
         # Rate class (generic RPM): wait 30-60s and probe again ONCE in
@@ -1615,6 +1662,40 @@ def touch_heartbeat(cfg: Config) -> None:
         pass
 
 
+def read_startup_smoke(cfg: Config, state: HopState,
+                       now: float | None = None) -> dict | None:
+    """Return autosetup state when its smoke says the egress is spent.
+
+    Autosetup writes smoke_verdict=limit just before the supervisor starts
+    the guard. 9Router's request-details observability may not have flushed
+    that request yet, so the guard treats the file as a first-class signal:
+    reroll before the first probe, even when the daily probe budget is
+    exhausted. A hop after the state write supersedes it.
+    """
+    path = cfg.autosetup_state_file
+    if not path:
+        return None
+    now = time.time() if now is None else now
+    try:
+        with open(path, encoding="utf-8") as f:
+            st = json.load(f)
+    except Exception:
+        return None
+    if str(st.get("status") or "") != "ready":
+        return None
+    if str(st.get("smoke_verdict") or "") != "limit":
+        return None
+    try:
+        updated = float(st.get("updated_at") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not updated or now - updated > cfg.startup_smoke_max_age_s:
+        return None
+    if state.last_hop_at and state.last_hop_at >= updated:
+        return None
+    return st
+
+
 # --------------------------------------------------------------------------
 # Main loop
 # --------------------------------------------------------------------------
@@ -1636,6 +1717,15 @@ def run(cfg: Config) -> int:
     next_probe = 0.0
     next_watchdog = 0.0
     next_logs_poll = 0.0
+    startup_trigger = ""
+    smoke = read_startup_smoke(cfg, state)
+    if smoke is not None:
+        startup_trigger = "smoke"
+        log("warn", "startup_smoke_limit",
+            pool=smoke.get("pool_id") or None,
+            smoke_verdict=smoke.get("smoke_verdict"),
+            note="autosetup's smoke already hit the free limit; rerolling "
+                 "before the first probe (budget-exempt)")
     admin = RouterAdmin(cfg) if (cfg.watchdog_enabled or cfg.logs_poll_enabled) else None
     if cfg.watchdog_enabled and not cfg.router_password:
         log("error", "watchdog_no_password",
@@ -1661,10 +1751,16 @@ def run(cfg: Config) -> int:
 
         probe_now = cfg.probe_enabled and now >= next_probe
         probe_trigger = "periodic"
+        if startup_trigger:
+            probe_now = cfg.probe_enabled
+            probe_trigger = startup_trigger
         if cfg.logs_poll_enabled and cfg.router_password and now >= next_logs_poll:
             if logs_poll_cycle(cfg, state, admin=admin, now=now):
                 probe_now = cfg.probe_enabled
-                probe_trigger = "logs"
+                # The startup smoke is the same wall one step earlier;
+                # keep its label and debounce exemption.
+                if probe_trigger != "smoke":
+                    probe_trigger = "logs"
             next_logs_poll = time.time() + cfg.logs_poll_interval_s
 
         if probe_now:
@@ -1673,6 +1769,7 @@ def run(cfg: Config) -> int:
             result = probe_cycle(cfg, state, last_working_model,
                                  trigger=probe_trigger,
                                  user_model=state.last_user_error_model)
+            startup_trigger = ""
             last_working_model = result["last_working_model"]
             state.last_probe_end_at = time.time()
             save_state(cfg.state_file, state)

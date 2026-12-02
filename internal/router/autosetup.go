@@ -79,6 +79,14 @@ func RunAutosetup(ctx context.Context, cfg config.Config) (int, AutosetupState) 
 	}
 	log.Printf("[autosetup] login OK")
 
+	if cfg.UserWallDetection {
+		if err := client.EnableUserWallDetection(ctx); err != nil {
+			log.Printf("[autosetup] WARNING: cannot enable request-details observability: %v (a user 429 will not trigger an immediate reroll; periodic probes still rotate)", err)
+		} else {
+			log.Printf("[autosetup] user-wall detection enabled (request-details observability)")
+		}
+	}
+
 	pools, err := client.ListPools(ctx)
 	if err != nil {
 		return fail("pool_failed", fmt.Errorf("list proxy pools: %w", err))

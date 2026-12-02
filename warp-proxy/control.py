@@ -100,7 +100,7 @@ def request_hop(payload: dict) -> dict:
         back_at = 0.0
     now = time.time()
     state = egress.load_state(now=now)
-    if reason in ("limit", "user_wall"):
+    if reason in ("limit", "user_wall", "startup_smoke"):
         burnt_ip = str(payload.get("burnt_ip") or state.get("last_ip", ""))
         if burnt_ip:
             egress.mark_burnt(state, burnt_ip, until=back_at or None, now=now)

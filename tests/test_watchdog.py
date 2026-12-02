@@ -220,7 +220,7 @@ class TestRotateStrategyAndLogs(unittest.TestCase):
                 if "request-details" in path:
                     return 200, {"details": [
                         {"id": "err-1", "provider": "opencode",
-                         "model": "oc/x-free", "timestamp": 2000.0}]}
+                         "model": "oc/x-free", "timestamp": 2090.0}]}
                 return super().call(method, path, body, timeout)
         self.state.last_probe_end_at = 1000.0
         self.assertTrue(guard.logs_poll_cycle(
@@ -228,6 +228,18 @@ class TestRotateStrategyAndLogs(unittest.TestCase):
         # The same id does not trigger again.
         self.assertFalse(guard.logs_poll_cycle(
             self.cfg, self.state, admin=LogsAdmin(), now=2200.0))
+
+    def test_logs_poll_ignores_stale_user_error(self):
+        class LogsAdmin(FakeAdmin):
+            def call(self, method, path, body=None, timeout=30):
+                if "request-details" in path:
+                    return 200, {"details": [
+                        {"id": "err-old", "provider": "opencode",
+                         "model": "oc/x-free", "timestamp": 1500.0}]}
+                return super().call(method, path, body, timeout)
+        self.state.last_probe_end_at = 1000.0
+        self.assertFalse(guard.logs_poll_cycle(
+            self.cfg, self.state, admin=LogsAdmin(), now=2100.0))
 
     def test_logs_poll_ignores_own_probe_errors(self):
         class LogsAdmin(FakeAdmin):
@@ -239,7 +251,7 @@ class TestRotateStrategyAndLogs(unittest.TestCase):
                 return super().call(method, path, body, timeout)
         self.state.last_probe_end_at = 1000.0
         self.assertFalse(guard.logs_poll_cycle(
-            self.cfg, self.state, admin=LogsAdmin(), now=2100.0))
+            self.cfg, self.state, admin=LogsAdmin(), now=1006.0))
 
     def test_probe_sends_stable_session_hint(self):
         captured = {}

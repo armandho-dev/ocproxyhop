@@ -97,7 +97,9 @@ Every variable is listed in `.env.example`. The ones changed most often:
 | `OPENCODE_SYNC_ENABLED` | `true` | Sync free models and header |
 | `OPENCODE_SYNC_INTERVAL_S` | `21600` | Sync interval; minimum effective 5 minutes |
 | `PROBE_INTERVAL_S` / `PROBE_DAILY_BUDGET` | `600` / `40` | Guard probe interval and UTC daily budget |
-| `USER_WALL_MIN_GAP_S` | `12` | Debounce for rerolls triggered by a user `429` |
+| `USER_WALL_DETECTION` | `true` | Autosetup enables 9Router request-details observability so user `429`s are visible |
+| `USER_WALL_MIN_GAP_S` / `USER_WALL_RECENT_S` | `12` / `120` | Reroll debounce and how recent a user error must be |
+| `LOGS_POLL_INTERVAL_S` | `10` | Request-details poll interval |
 | `WATCHDOG_INTERVAL_S` | `300` | Pool and binding verification interval |
 | `OC_IMAGE_TAG` | `latest` | Image tag; use a previous SHA to roll back |
 

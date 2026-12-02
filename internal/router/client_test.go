@@ -13,15 +13,18 @@ import (
 )
 
 type fakeDashboard struct {
-	mu           sync.Mutex
-	pools        []Pool
-	settings     map[string]any
-	keys         []APIKeyRecord
-	customModels []CustomModel
-	overrides    map[string]string
-	testOK       bool
-	tests        int
-	lastPool     PoolSpec
+	mu            sync.Mutex
+	pools         []Pool
+	settings      map[string]any
+	keys          []APIKeyRecord
+	customModels  []CustomModel
+	overrides     map[string]string
+	testOK        bool
+	tests         int
+	lastPool      PoolSpec
+	observability bool
+	maxRecords    int
+	maxJSONSize   int
 }
 
 func newFakeDashboard(t *testing.T) (*fakeDashboard, *httptest.Server) {
@@ -127,7 +130,12 @@ func newFakeDashboard(t *testing.T) (*fakeDashboard, *httptest.Server) {
 		defer f.mu.Unlock()
 		switch r.Method {
 		case http.MethodGet:
-			writeJSON(w, 200, map[string]any{"providerStrategies": f.settings})
+			writeJSON(w, 200, map[string]any{
+				"providerStrategies":       f.settings,
+				"enableObservability":      f.observability,
+				"observabilityMaxRecords":  f.maxRecords,
+				"observabilityMaxJsonSize": f.maxJSONSize,
+			})
 		case http.MethodPatch:
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -136,6 +144,15 @@ func newFakeDashboard(t *testing.T) (*fakeDashboard, *httptest.Server) {
 			}
 			if strategies, ok := body["providerStrategies"].(map[string]any); ok {
 				f.settings = strategies
+			}
+			if v, ok := body["enableObservability"].(bool); ok {
+				f.observability = v
+			}
+			if v, ok := body["observabilityMaxRecords"].(float64); ok {
+				f.maxRecords = int(v)
+			}
+			if v, ok := body["observabilityMaxJsonSize"].(float64); ok {
+				f.maxJSONSize = int(v)
 			}
 			writeJSON(w, 200, map[string]any{"ok": true})
 		default:

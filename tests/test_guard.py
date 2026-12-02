@@ -5,6 +5,7 @@ Run:  python3 -m unittest discover -s tests -v
   or: python3 tests/test_guard.py
 """
 
+import json
 import os
 import sys
 import tempfile
@@ -352,6 +353,75 @@ class TestProbeSession(unittest.TestCase):
         self.assertIn("user_wall_hop_skipped", names)
         verdict = [kw for e, kw in events if e == "user_wall_egress_ok"][0]
         self.assertFalse(verdict["rerolled"])
+
+    def test_startup_smoke_rerolls_despite_budget_and_debounce(self):
+        tmp = tempfile.mkdtemp()
+        cfg = guard.Config(router_base="http://9router:20128",
+                           probe_model="oc/x-free",
+                           state_file=os.path.join(tmp, "state.json"),
+                           probe_daily_budget=1)
+        now = 1_764_547_200.0
+        events = []
+        hops = []
+
+        def fake_probe(*_args, **_kwargs):
+            return ("ok", 200, "{}", 0, "oc/x-free", False, 0.0)
+
+        def fake_hop(_cfg, payload=None):
+            hops.append(payload)
+            return True, {"ok": True, "old_ip": "2a09:bac5:3a23::1",
+                          "new_ip": "2a09:bac5:3a27::1"}
+
+        # Already over budget and inside the user-wall debounce window:
+        # the smoke verdict must still reroll.
+        state = guard.HopState(last_hop_at=now - 3, probes_today=99)
+        orig = (guard.probe_with_fallback, guard.request_hop,
+                guard.fetch_free_models, guard.log)
+        guard.probe_with_fallback = fake_probe
+        guard.request_hop = fake_hop
+        guard.fetch_free_models = lambda _cfg: []
+        guard.log = lambda _level, event, **kw: events.append((event, kw))
+        try:
+            res = guard.probe_cycle(cfg, state, now=now, trigger="smoke")
+        finally:
+            (guard.probe_with_fallback, guard.request_hop,
+             guard.fetch_free_models, guard.log) = orig
+
+        self.assertEqual(res["classification"], "ok")
+        self.assertTrue(res["hopped"])
+        self.assertTrue(res["hop_ok"])
+        self.assertEqual(len(hops), 1)
+        self.assertEqual(hops[0]["reason"], "startup_smoke")
+        names = [e for e, _ in events]
+        self.assertIn("startup_smoke_reroll", names)
+        self.assertIn("startup_smoke_egress_ok", names)
+        self.assertNotIn("probe_budget_exhausted", names)
+
+    def test_read_startup_smoke(self):
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "autosetup-state.json")
+        cfg = guard.Config(state_file=os.path.join(tmp, "state.json"),
+                           autosetup_state_file=path,
+                           startup_smoke_max_age_s=900)
+        now = 1_764_547_200.0
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"status": "ready", "smoke_verdict": "limit",
+                       "pool_id": "pool-1", "updated_at": now - 10}, f)
+
+        self.assertIsNotNone(guard.read_startup_smoke(
+            cfg, guard.HopState(), now=now))
+        # A hop after autosetup supersedes the smoke verdict.
+        self.assertIsNone(guard.read_startup_smoke(
+            cfg, guard.HopState(last_hop_at=now), now=now))
+        # Stale state must not cause a hop on every guard restart.
+        self.assertIsNone(guard.read_startup_smoke(
+            cfg, guard.HopState(), now=now + 1000))
+
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"status": "ready", "smoke_verdict": "ok",
+                       "updated_at": now}, f)
+        self.assertIsNone(guard.read_startup_smoke(
+            cfg, guard.HopState(), now=now))
 
     def test_user_wall_rerolls_without_a_probe_model(self):
         tmp = tempfile.mkdtemp()

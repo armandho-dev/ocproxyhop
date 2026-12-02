@@ -340,6 +340,7 @@ func (s *supervisor) guardEnv(routerBase, proxyURL, apiKey string) []string {
 		"POOL_NAME", s.cfg.PoolName,
 		"NINE_ROUTER_API_KEY", apiKey,
 		"GUARD_STATE_FILE", filepath.Join(s.cfg.StateDir, "guard", "state.json"),
+		"AUTOSETUP_STATE_FILE", s.cfg.StateFile,
 	)
 	return env
 }

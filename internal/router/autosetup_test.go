@@ -16,25 +16,26 @@ func autosetupConfig(t *testing.T, base string) config.Config {
 	t.Helper()
 	dir := t.TempDir()
 	return config.Config{
-		StateDir:         dir,
-		RouterBase:       base,
-		RouterPassword:   "secret",
-		RouterPort:       20128,
-		ProxyUser:        "ocproxyhop",
-		ProxyPass:        "proxy-secret",
-		ProxyHost:        "proxy.internal",
-		ProxyAlias:       "ocproxyhop",
-		ProxyPort:        1080,
-		PoolName:         "ocproxyhop",
-		KeyName:          "ocproxyhop",
-		StateFile:        filepath.Join(dir, "autosetup-state.json"),
-		APIKeyFile:       filepath.Join(dir, "guard-api-key.json"),
-		HealthTimeout:    2 * time.Second,
-		HealthPoll:       10 * time.Millisecond,
-		SmokeTimeout:     2 * time.Second,
-		SkipSmoke:        true,
-		AutosetupEnabled: true,
-		DockerDiscovery:  false,
+		StateDir:          dir,
+		RouterBase:        base,
+		RouterPassword:    "secret",
+		RouterPort:        20128,
+		ProxyUser:         "ocproxyhop",
+		ProxyPass:         "proxy-secret",
+		ProxyHost:         "proxy.internal",
+		ProxyAlias:        "ocproxyhop",
+		ProxyPort:         1080,
+		PoolName:          "ocproxyhop",
+		KeyName:           "ocproxyhop",
+		StateFile:         filepath.Join(dir, "autosetup-state.json"),
+		APIKeyFile:        filepath.Join(dir, "guard-api-key.json"),
+		HealthTimeout:     2 * time.Second,
+		HealthPoll:        10 * time.Millisecond,
+		SmokeTimeout:      2 * time.Second,
+		SkipSmoke:         true,
+		AutosetupEnabled:  true,
+		DockerDiscovery:   false,
+		UserWallDetection: true,
 	}
 }
 
@@ -63,6 +64,10 @@ func TestRunAutosetupHappyPath(t *testing.T) {
 	entry := fake.settings["opencode"].(map[string]any)
 	if entry["proxyPoolId"] != "pool-1" {
 		t.Fatalf("binding = %+v", fake.settings)
+	}
+	if !fake.observability {
+		t.Fatalf("user-wall detection not enabled: observability=%v",
+			fake.observability)
 	}
 
 	var saved AutosetupState

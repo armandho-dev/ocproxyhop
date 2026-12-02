@@ -38,6 +38,10 @@ type Config struct {
 	HealthPoll    time.Duration
 	SmokeTimeout  time.Duration
 	SkipSmoke     bool
+	// UserWallDetection enables 9Router's request-details observability so
+	// the guard can see a user 429 and reroll immediately. 9Router leaves it
+	// off by default; without it the guard is blind to user chat errors.
+	UserWallDetection bool
 
 	AutosetupEnabled bool
 	AutosetupRetry   time.Duration
@@ -106,6 +110,8 @@ func Load() Config {
 		HealthPoll:    time.Second,
 		SmokeTimeout:  time.Duration(envInt("AUTOSETUP_SMOKE_TIMEOUT_S", 120)) * time.Second,
 		SkipSmoke:     envBool("SKIP_SMOKE", false),
+
+		UserWallDetection: envBool("USER_WALL_DETECTION", true),
 
 		AutosetupEnabled: envBool("AUTOSETUP_ENABLED", true),
 		AutosetupRetry:   time.Duration(envInt("AUTOSETUP_RETRY_S", 60)) * time.Second,

@@ -245,6 +245,14 @@ func (c *Client) PatchSettings(ctx context.Context, body map[string]any) error {
 	return nil
 }
 
+// EnableUserWallDetection turns on 9Router's request-details log. It is
+// off by default, and without it the guard never sees a user chat error:
+// the guard would only react to its own periodic probes. Existing
+// observability limits are left untouched.
+func (c *Client) EnableUserWallDetection(ctx context.Context) error {
+	return c.PatchSettings(ctx, map[string]any{"enableObservability": true})
+}
+
 // BindProviderPool sets providerStrategies[provider].proxyPoolId and removes
 // rotateStrategy, which 9Router would otherwise use to override the binding.
 func (c *Client) BindProviderPool(ctx context.Context, provider, poolID string) error {

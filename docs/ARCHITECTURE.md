@@ -56,6 +56,12 @@ a proxy failure return 502 instead of falling back to the real IP.
 Signals:
 
 - Polling the dashboard request-details endpoint for new user errors.
+  9Router leaves request-details observability off by default; autosetup
+  enables it (`USER_WALL_DETECTION`) because without it the endpoint never
+  records a user error and the guard would only see its own probes.
+- Autosetup's startup smoke verdict: a `limit` verdict means the egress was
+  already spent before the guard started, so the guard rerolls before its
+  first probe even when the daily probe budget is exhausted.
 - Periodic probes to `/v1/chat/completions` using an available free model.
   Probes consume quota, so the interval is adaptive and capped per UTC day.
 
