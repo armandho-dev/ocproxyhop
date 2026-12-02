@@ -45,7 +45,8 @@ container ocproxyhop
 5. The relay closes a tunnel when the epoch changes or the connection is idle
    for 10 minutes.
 6. While health is `degraded`, the front proxy holds new CONNECTs for up to
-   `FRONT_GRACE_S` seconds. After that the request still fails with 502.
+   `FRONT_GRACE_S` seconds (default 45). After that the request still fails
+   with 502.
 
 Other providers have no `proxyPoolId`, so they stay direct. `strictProxy` makes
 a proxy failure return 502 instead of falling back to the real IP.

@@ -88,7 +88,7 @@ Every variable is listed in `.env.example`. The ones changed most often:
 | `HOP_TOKEN` | generated | Bearer token for the control `/hop` endpoint |
 | `PROXY_URL` | empty | Full pool URL when auto-discovery picks the wrong host |
 | `PROXY_PUBLISH_ADDR` / `PROXY_PUBLISH_PORT` | `0.0.0.0` / `1080` | Host fallback for the front proxy |
-| `FRONT_GRACE_S` | `20` | Hold new CONNECTs during hop/repair; `0` = disabled |
+| `FRONT_GRACE_S` | `45` | Hold new CONNECTs during hop/repair; `0` = disabled |
 | `MASQUE_HTTP2` | empty | `1` = MASQUE over TCP/443 |
 | `MASQUE_UPSTREAM_PROXY` | empty | `http://host:port` for networks with a forced HTTP proxy |
 | `MASQUE_INSECURE` | empty | `1` = disable TLS pinning; trusted networks only |

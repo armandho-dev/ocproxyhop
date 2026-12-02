@@ -75,7 +75,7 @@ func TestControlDialHost(t *testing.T) {
 
 func TestLoadFrontGrace(t *testing.T) {
 	t.Setenv("FRONT_GRACE_S", "")
-	if got := Load().FrontGrace; got != 20*time.Second {
+	if got := Load().FrontGrace; got != 45*time.Second {
 		t.Fatalf("default FrontGrace = %s", got)
 	}
 	t.Setenv("FRONT_GRACE_S", "0")
