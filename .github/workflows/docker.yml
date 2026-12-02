@@ -1,0 +1,71 @@
+name: docker
+
+# Build + publish image ocproxyhop ke GHCR (ghcr.io/armandho-dev/...).
+# Repo private -> package GHCR private; pull di VM butuh
+# `docker login ghcr.io` dengan PAT read:packages (sekali saja).
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Go unit tests
+        run: |
+          gofmt -l cmd internal
+          test -z "$(gofmt -l cmd internal)"
+          go vet ./...
+          go test ./...
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests
+      - name: Syntax checks
+        run: |
+          python3 -m py_compile warp-proxy/egress.py warp-proxy/control.py \
+            warp-proxy/masque_shim.py guard/guard.py
+          sh -n warp-proxy/entrypoint.sh scripts/diagnose-egress.sh \
+            scripts/update-proxy.sh
+
+  build:
+    # SATU image: ocproxyhop-proxy (front + WARP MASQUE egress + guard).
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/ocproxyhop-proxy
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,format=short
+            type=semver,pattern={{version}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: proxy-image/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=ocproxyhop-proxy
+          cache-to: type=gha,scope=ocproxyhop-proxy,mode=max

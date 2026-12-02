@@ -1,0 +1,12 @@
+.git
+.gitignore
+.github
+openhop
+tests
+docs
+examples
+scripts
+*.md
+.env*
+__pycache__
+*.pyc

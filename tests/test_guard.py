@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Unit test guard ocproxyhop — stdlib unittest, tanpa Docker/network.
+
+Jalankan:  python3 -m unittest discover -s tests -v
+       atau: python3 tests/test_guard.py
+"""
+
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "guard"))
+
+import guard  # noqa: E402
+
+
+class TestClassify(unittest.TestCase):
+    def test_ok(self):
+        self.assertEqual(guard.classify_response(200, '{"choices":[]}'), "ok")
+
+    def test_429_is_limit(self):
+        self.assertEqual(guard.classify_response(429, ""), "limit")
+
+    def test_free_limit_body_is_limit(self):
+        body = '{"error":{"message":"Free usage limit reached"}}'
+        self.assertEqual(guard.classify_response(400, body), "limit")
+
+    def test_quota_body_is_limit(self):
+        self.assertEqual(guard.classify_response(403, "quota exceeded"), "limit")
+
+    def test_auth_not_limit(self):
+        self.assertEqual(guard.classify_response(401, "API key required"), "auth")
+        self.assertEqual(guard.classify_response(403, "forbidden"), "auth")
+
+    def test_5xx_is_upstream(self):
+        self.assertEqual(guard.classify_response(502, "bad gateway"), "upstream")
+        self.assertEqual(guard.classify_response(0, ""), "upstream")
+
+    def test_unknown(self):
+        self.assertEqual(guard.classify_response(404, "something else"), "unknown")
+
+    def test_model_unavailable_is_unavailable(self):
+        # Terverifikasi live 2026-12-01: model free lama membalas 400 ini.
+        body = '{"error":{"type":"server_error","message":"Upstream request failed: Model is unavailable."}}'
+        self.assertEqual(guard.classify_response(400, body), "unavailable")
+
+    def test_model_protocol_unsupported_is_unavailable(self):
+        body = '{"error":{"type":"ModelProtocolUnsupported","message":"Model does not support this protocol."}}'
+        self.assertEqual(guard.classify_response(400, body), "unavailable")
+
+    def test_model_not_found_is_unavailable(self):
+        self.assertEqual(guard.classify_response(404, "model not found"), "unavailable")
+
+    def test_unavailable_never_hops(self):
+        ok, _ = guard.decide_hop("unavailable", guard.HopState(),
+                                 guard.Config(), now=10_000.0)
+        self.assertFalse(ok)
+
+    def test_free_usage_limit_error_is_limit(self):
+        body = '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Rate limit exceeded"}}'
+        self.assertEqual(guard.classify_response(429, body), "limit")
+
+    def test_proxy_strict_is_proxy(self):
+        body = "Proxy required but failed (strictProxy=true)"
+        self.assertEqual(guard.classify_response(502, body), "proxy")
+
+    def test_gate_is_gate_not_limit(self):
+        self.assertEqual(guard.classify_response(403, "FreeTierError"), "gate")
+        self.assertEqual(
+            guard.classify_response(403, "can only be used from within OpenCode"), "gate")
+
+
+class TestHelpers(unittest.TestCase):
+    def test_choose_free_model_prefers_free_suffix(self):
+        ids = ["kr/claude-sonnet-4.5", "oc/big-pickle", "oc/deepseek-v4-flash-free"]
+        # deepseek-v4-flash-free is dead upstream and filtered like 9Router.
+        self.assertEqual(guard.choose_free_model(ids), "oc/big-pickle")
+
+    def test_choose_free_model_fallback_oc(self):
+        self.assertEqual(guard.choose_free_model(["oc/big-pickle"]), "oc/big-pickle")
+        self.assertEqual(guard.choose_free_model(["kr/x"]), "")
+
+    def test_choose_free_models_order(self):
+        ids = ["oc/union-alpha", "oc/jev-1.13-free", "kr/x", "oc/muse-spark-1.3-contributor-free"]
+        self.assertEqual(
+            guard.choose_free_models(ids),
+            ["oc/jev-1.13-free", "oc/muse-spark-1.3-contributor-free", "oc/union-alpha"])
+
+
+class TestProbeFallback(unittest.TestCase):
+    def setUp(self):
+        self.cfg = guard.Config()
+
+    def test_stream_variant_rescues_protocol_model(self):
+        # Model hanya menerima stream: non-stream unavailable, stream 429.
+        def fake(model, stream):
+            if model == "oc/jev-1.13-free" and stream:
+                return ("limit", 429, "FreeUsageLimitError", 0)
+            return ("unavailable", 400, "ModelProtocolUnsupported", 0)
+        cls, status, _s, _r, model, used_stream, _b = guard.probe_with_fallback(
+            self.cfg, ["oc/jev-1.13-free"], probe_fn=fake)
+        self.assertEqual((cls, status, model, used_stream),
+                         ("limit", 429, "oc/jev-1.13-free", True))
+
+    def test_falls_through_dead_models(self):
+        calls = []
+        def fake(model, stream):
+            calls.append((model, stream))
+            if model == "oc/dead-free":
+                return ("unavailable", 400, "Model is unavailable", 0)
+            return ("ok", 200, "{}", 0)
+        cls, _st, _s, _r, model, used_stream, _b = guard.probe_with_fallback(
+            self.cfg, ["oc/dead-free", "oc/live-free"], probe_fn=fake)
+        self.assertEqual((cls, model, used_stream), ("ok", "oc/live-free", False))
+        self.assertEqual(calls, [("oc/dead-free", False), ("oc/dead-free", True),
+                                 ("oc/live-free", False)])
+
+    def test_all_unavailable(self):
+        def fake(model, stream):
+            return ("unavailable", 400, "Model is unavailable", 0)
+        cls, _st, _s, _r, model, _u, _b = guard.probe_with_fallback(
+            self.cfg, ["oc/a-free", "oc/b-free"], probe_fn=fake)
+        self.assertEqual((cls, model), ("unavailable", ""))
+
+    def test_clear_verdict_stops_fallback(self):
+        calls = []
+        def fake(model, stream):
+            calls.append(model)
+            return ("auth", 401, "API key required", 0)
+        cls, _st, _s, _r, _m, _u, _b = guard.probe_with_fallback(
+            self.cfg, ["oc/a-free", "oc/b-free"], probe_fn=fake)
+        self.assertEqual(cls, "auth")
+        self.assertEqual(calls, ["oc/a-free"])
+
+    def test_parse_retry_after(self):
+        self.assertEqual(guard.parse_retry_after({"retry-after": "120"}), 120)
+        self.assertEqual(guard.parse_retry_after({"retry-after": "99999"}), 1800)
+        self.assertEqual(guard.parse_retry_after({}), 0)
+        self.assertEqual(guard.parse_retry_after({"retry-after": "Wed, 01 Dec 2026"}), 0)
+
+
+class TestDecideHop(unittest.TestCase):
+    def setUp(self):
+        self.cfg = guard.Config(cooldown_s=75, backoff_s=180, max_failed_hops=15)
+
+    def test_hop_on_limit_fresh_state(self):
+        ok, _ = guard.decide_hop("limit", guard.HopState(), self.cfg, now=10_000.0)
+        self.assertTrue(ok)
+
+    def test_no_hop_when_not_limit(self):
+        for cls in ("ok", "auth", "gate", "upstream", "unknown"):
+            ok, _ = guard.decide_hop(cls, guard.HopState(), self.cfg, now=10_000.0)
+            self.assertFalse(ok, cls)
+
+    def test_hop_on_proxy_failure(self):
+        ok, _ = guard.decide_hop("proxy", guard.HopState(), self.cfg, now=10_000.0)
+        self.assertTrue(ok)
+
+    def test_cooldown_blocks(self):
+        st = guard.HopState(last_hop_at=10_000.0)
+        ok, reason = guard.decide_hop("limit", st, self.cfg, now=10_030.0)
+        self.assertFalse(ok)
+        self.assertIn("cooldown", reason)
+
+    def test_cooldown_passes(self):
+        st = guard.HopState(last_hop_at=10_000.0)
+        ok, _ = guard.decide_hop("limit", st, self.cfg, now=10_100.0)
+        self.assertTrue(ok)
+
+    def test_backoff_blocks(self):
+        st = guard.HopState(last_hop_at=0.0, last_failure_at=10_000.0, failed_hops=1)
+        ok, reason = guard.decide_hop("limit", st, self.cfg, now=10_100.0)
+        self.assertFalse(ok)
+        self.assertIn("backoff", reason)
+
+    def test_max_failed_blocks(self):
+        st = guard.HopState(failed_hops=15)
+        ok, _ = guard.decide_hop("limit", st, self.cfg, now=99_999.0)
+        self.assertFalse(ok)
+
+
+class TestRecordHop(unittest.TestCase):
+    def test_success_resets_failures_and_burns_prefix(self):
+        st = guard.HopState(failed_hops=3)
+        guard.record_hop_result(st, True, now=100.0, old_prefix="2606:4700:1:2")
+        self.assertEqual(st.failed_hops, 0)
+        self.assertEqual(st.total_hops, 1)
+        self.assertIn("2606:4700:1:2", st.burnt_prefixes)
+
+    def test_failure_increments(self):
+        st = guard.HopState()
+        guard.record_hop_result(st, False, now=100.0)
+        self.assertEqual(st.failed_hops, 1)
+        self.assertEqual(st.last_failure_at, 100.0)
+
+    def test_prefix64(self):
+        self.assertEqual(guard.prefix64("2606:4700:4700:1234:5678::1"), "2606:4700:4700:1234::")
+        # Bentuk terkompresi harus memberi /64 yang sama (bug v1: split ":")
+        self.assertEqual(guard.prefix64("2606:4700:4700:1234::1"), "2606:4700:4700:1234::")
+        self.assertEqual(guard.prefix64("2606:4700::1"), "2606:4700::")
+        self.assertEqual(guard.prefix64("104.28.1.2"), "104.28.1.2")
+        self.assertEqual(guard.prefix64(""), "")
+
+    def test_stream_200_with_limit_error_is_limit(self):
+        # Varian stream:true membalas 200 dengan event error di body SSE.
+        body = 'data: {"error":{"type":"FreeUsageLimitError","message":"Rate limit exceeded"}}\n\n'
+        self.assertEqual(guard.classify_response(200, body), "limit")
+
+    def test_stream_200_normal_is_ok(self):
+        body = 'data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n\n'
+        self.assertEqual(guard.classify_response(200, body), "ok")
+
+    def test_state_roundtrip(self):
+        st = guard.HopState(last_hop_at=1.5, failed_hops=2, burnt_prefixes=["a:b:c:d"])
+        st2 = guard.HopState.from_dict(st.to_dict())
+        self.assertEqual(st2.last_hop_at, 1.5)
+        self.assertEqual(st2.failed_hops, 2)
+        self.assertEqual(st2.burnt_prefixes, ["a:b:c:d"])
+
+
+if __name__ == "__main__":
+    unittest.main()

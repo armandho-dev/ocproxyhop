@@ -1,0 +1,21 @@
+# Secret & state lokal — jangan pernah di-commit
+.env
+*.bak
+
+# Reference implementation lokal (tidak boleh ikut commit)
+openhop/
+
+# Data runtime
+project/
+data/
+*.sqlite
+*.db
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# OS/editor
+.DS_Store
+*.swp

@@ -1,0 +1,96 @@
+# ocproxyhop-proxy — SATU container proxy untuk 9Router yang
+# sudah jalan di stack lain. Network 9Router TIDAK perlu diubah:
+# container ini menemukan 9Router lewat Docker socket dan
+# otomatis gabung ke network-nya. Bila socket tidak tersedia,
+# port 1080 dipublish ke host sebagai fallback.
+#
+# Stack 9Router lo tidak diubah. Container ini auto-register ke
+# Proxy Pools bawaan 9Router saat start: login dashboard -> buat
+# Proxy Pool "ocproxyhop" (strictProxy) -> bind OpenCode Free ->
+# API key guard -> guard jalan. Lo cukup connect OpenCode Free
+# di dashboard 9Router.
+#
+# Egress hanya WARP MASQUE (usque). Tidak ada fallback direct:
+# tunnel mati = request OpenCode Free gagal 502.
+#
+# Pakai:
+#   cp .env.proxy.example .env         # isi ROUTER_PASSWORD dll
+#   docker compose -f docker-compose.proxy.yml up -d --build
+#   docker compose -f docker-compose.proxy.yml logs -f
+#
+# Proxy URL selalu ber-password; PROXY_PASS kosong = dibuat
+# otomatis dan disimpan di volume state.
+
+services:
+  ocproxyhop:
+    build:
+      context: .
+      dockerfile: proxy-image/Dockerfile
+    image: ocproxyhop-proxy:latest
+    container_name: ocproxyhop
+    restart: unless-stopped
+    environment:
+      ROUTER_BASE: ${ROUTER_BASE:-http://9router:20128}
+      # Kosong = auto-discovery (network 9Router -> host gateway).
+      PROXY_HOST: ${PROXY_HOST:-}
+      HOST_IP: ${HOST_IP:-}
+      # URL pool lengkap; isi bila port publish host bukan 1080.
+      PROXY_URL: ${PROXY_URL:-}
+      # Tahan CONNECT baru selama hop/repair (detik); 0 = mati.
+      FRONT_GRACE_S: ${FRONT_GRACE_S:-20}
+      DOCKER_DISCOVERY: ${DOCKER_DISCOVERY:-true}
+      # Password dashboard 9Router lo saat ini. Bila masih default
+      # bawaan ("123456" tanpa INITIAL_PASSWORD), ganti dulu di
+      # dashboard via 127.0.0.1:20128 — login remote dengan
+      # default dipaksa mustChangePassword oleh 9Router.
+      ROUTER_PASSWORD: ${ROUTER_PASSWORD:-}
+      # false = mode manual: pool dibuat sendiri di dashboard
+      # 9Router (URL http://user:pass@ocproxyhop:1080, Strict ON);
+      # supervisor tidak memanggil API setup 9Router.
+      AUTOSETUP_ENABLED: ${AUTOSETUP_ENABLED:-true}
+      # API key 9Router untuk guard (mode manual; mode auto dibuatkan)
+      NINE_ROUTER_API_KEY: ${NINE_ROUTER_API_KEY:-}
+      # Kredensial front proxy (pool URL memakai ini). Kosong =
+      # dibuat otomatis + disimpan di volume state.
+      PROXY_USER: ${PROXY_USER:-ocproxyhop}
+      PROXY_PASS: ${PROXY_PASS:-}
+      # Token control hop. Kosong = dibuat otomatis di volume.
+      HOP_TOKEN: ${HOP_TOKEN:-}
+      # WARP MASQUE. Upstream proxy hanya untuk jaringan yang
+      # memaksa HTTP proxy keluar; format http://host:port.
+      MASQUE_HTTP2: ${MASQUE_HTTP2:-}
+      MASQUE_UPSTREAM_PROXY: ${MASQUE_UPSTREAM_PROXY:-}
+      MASQUE_INSECURE: ${MASQUE_INSECURE:-}
+      # Sinkronisasi daftar model OpenCode Free + header
+      # x-opencode-client dari katalog upstream ke 9Router.
+      OPENCODE_SYNC_ENABLED: ${OPENCODE_SYNC_ENABLED:-true}
+      OPENCODE_SYNC_INTERVAL_S: ${OPENCODE_SYNC_INTERVAL_S:-21600}
+      # Probe guard.
+      PROBE_MODEL: ${PROBE_MODEL:-}
+      PROBE_ENABLED: ${PROBE_ENABLED:-true}
+      PROBE_INTERVAL_S: ${PROBE_INTERVAL_S:-600}
+      PROBE_INTERVAL_MAX_S: ${PROBE_INTERVAL_MAX_S:-1800}
+      PROBE_DAILY_BUDGET: ${PROBE_DAILY_BUDGET:-40}
+      WATCHDOG_ENABLED: ${WATCHDOG_ENABLED:-true}
+      WATCHDOG_INTERVAL_S: ${WATCHDOG_INTERVAL_S:-300}
+    # Fallback bila Docker socket tidak tersedia. Ganti ke
+    # 127.0.0.1 bila hanya mau diagnose dari host.
+    ports:
+      - "${PROXY_PUBLISH_ADDR:-0.0.0.0}:${PROXY_PUBLISH_PORT:-1080}:1080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ocproxyhop-state:/var/lib/ocproxyhop
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    group_add:
+      - "${DOCKER_GID:-999}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Batas longgar untuk WARP + Python + Go. Naikkan bila perlu.
+    mem_limit: 512m
+    cpus: 1.0
+
+volumes:
+  ocproxyhop-state:

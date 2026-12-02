@@ -1,0 +1,1 @@
+{"$schema":"https://opencode.ai/config.json","model":"9router/oc/jev-1.13-free","provider":{"9router":{"models":{"oc/jev-1.13-free":{"name":"OpenCode Free via 9Router + WARP (ganti dengan oc/*-free aktif dari dashboard)"}},"name":"9Router (ocproxyhop)","npm":"@ai-sdk/openai-compatible","options":{"apiKey":"{env:NINE_ROUTER_KEY}","baseURL":"http://localhost:20128/v1"}}}}
