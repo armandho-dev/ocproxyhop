@@ -254,6 +254,36 @@ class TestRotateStrategyAndLogs(unittest.TestCase):
         self.assertFalse(guard.logs_poll_cycle(
             self.cfg, self.state, admin=LogsAdmin(), now=1006.0))
 
+    def test_logs_poll_ignores_late_hung_probe_row(self):
+        class LogsAdmin(FakeAdmin):
+            def call(self, method, path, body=None, timeout=30):
+                if "request-details" in path:
+                    return 200, {"details": [
+                        {"id": "err-late", "provider": "opencode",
+                         "model": "oc/x-free", "timestamp": 2150.0}]}
+                return super().call(method, path, body, timeout)
+        self.state.last_probe_end_at = 2100.0
+        self.state.probe_late_error_until = 2200.0
+        self.state.probe_late_error_model = "oc/x-free"
+        self.assertFalse(guard.logs_poll_cycle(
+            self.cfg, self.state, admin=LogsAdmin(), now=2200.0))
+
+    def test_logs_poll_late_probe_window_expires(self):
+        class LogsAdmin(FakeAdmin):
+            def call(self, method, path, body=None, timeout=30):
+                if "request-details" in path:
+                    return 200, {"details": [
+                        {"id": "err-after", "provider": "opencode",
+                         "model": "oc/x-free", "timestamp": 2210.0}]}
+                return super().call(method, path, body, timeout)
+        self.state.last_probe_end_at = 2100.0
+        self.state.probe_late_error_until = 2200.0
+        self.state.probe_late_error_model = "oc/x-free"
+        self.assertTrue(guard.logs_poll_cycle(
+            self.cfg, self.state, admin=LogsAdmin(), now=2220.0))
+        self.assertEqual(self.state.probe_late_error_until, 0.0)
+        self.assertEqual(self.state.probe_late_error_model, "")
+
     def test_probe_sends_stable_session_hint(self):
         captured = {}
 

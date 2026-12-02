@@ -277,7 +277,7 @@ class TestProbeSession(unittest.TestCase):
         events = []
         hops = []
         results = [
-            ("upstream", 0, "", 0, "", False, 0.0),
+            ("upstream", 0, "", 0, "oc/x-free", False, 0.0),
             ("ok", 200, "{}", 0, "oc/x-free", False, 0.0),
         ]
 
@@ -313,6 +313,12 @@ class TestProbeSession(unittest.TestCase):
         self.assertIn("hop_result", names)
         verdicts = [kw for e, kw in events if e == "probe"]
         self.assertEqual(verdicts[0]["classification"], "hang")
+        # 9Router writes the abandoned probe's error row at its own 120 s
+        # timeout; remember the model and window so it is not a user wall.
+        self.assertEqual(state.probe_late_error_model, "oc/x-free")
+        self.assertEqual(
+            state.probe_late_error_until,
+            now + (guard.ROUTER_UPSTREAM_TIMEOUT_S - cfg.probe_timeout_s) + 15)
 
     def test_probe_timeout_with_router_down_does_not_hop(self):
         tmp = tempfile.mkdtemp()

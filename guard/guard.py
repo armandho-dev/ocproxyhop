@@ -48,6 +48,11 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
+# 9Router's impersonating client aborts a stalled upstream request here.
+# A probe the guard abandoned earlier can still be written to
+# request-details at this point, long after the guard moved on.
+ROUTER_UPSTREAM_TIMEOUT_S = 120
+
 # --------------------------------------------------------------------------
 # Configuration (all from env, see .env.example)
 # --------------------------------------------------------------------------
@@ -360,6 +365,11 @@ class HopState:
     last_watchdog_at: float = 0.0
     seen_error_ids: list = field(default_factory=list)
     last_probe_end_at: float = 0.0
+    # A probe that hit the 75 s timeout is still running inside 9Router
+    # until its 120 s client timeout. Remember the model and the window
+    # so that late error row is not mistaken for a new user wall.
+    probe_late_error_until: float = 0.0
+    probe_late_error_model: str = ""
     logs_poll_ok_at: float = 0.0
     # Streak dedup per egress (hop_since_limit: a successful hop since the
     # last limit verdict) and the last user error model from logs.
@@ -417,6 +427,8 @@ class HopState:
             "last_watchdog_at": self.last_watchdog_at,
             "seen_error_ids": self.seen_error_ids[-50:],
             "last_probe_end_at": self.last_probe_end_at,
+            "probe_late_error_until": self.probe_late_error_until,
+            "probe_late_error_model": self.probe_late_error_model,
             "logs_poll_ok_at": self.logs_poll_ok_at,
             "hop_since_limit": self.hop_since_limit,
             "last_limit_at": self.last_limit_at,
@@ -454,6 +466,8 @@ class HopState:
             last_watchdog_at=float(d.get("last_watchdog_at", 0.0)),
             seen_error_ids=[str(x) for x in (d.get("seen_error_ids") or [])][-50:],
             last_probe_end_at=float(d.get("last_probe_end_at", 0.0)),
+            probe_late_error_until=float(d.get("probe_late_error_until", 0.0)),
+            probe_late_error_model=str(d.get("probe_late_error_model", "")),
             logs_poll_ok_at=float(d.get("logs_poll_ok_at", 0.0)),
             hop_since_limit=bool(d.get("hop_since_limit", False)),
             last_limit_at=float(d.get("last_limit_at", 0.0)),
@@ -1173,8 +1187,10 @@ def logs_poll_cycle(cfg: Config, state: HopState, admin=None,
     ?provider=opencode&status=error (dashboard cookie; the API redacts
     error bodies, so this is only a trigger). Errors from the guard's own
     probe are filtered out: timestamp <= last_probe_end_at + 5s grace
-    (9Router flushes in batches of ~5s). Ids already seen do not trigger
-    again. A poll failure returns False + a warn log, never a crash.
+    (9Router flushes in batches of ~5s). A hung probe keeps running
+    inside 9Router until its 120 s timeout, so a late row for that probe
+    model is also ignored. Ids already seen do not trigger again. A poll
+    failure returns False + a warn log, never a crash.
     """
     now = time.time() if now is None else now
     admin = admin or RouterAdmin(cfg)
@@ -1217,6 +1233,18 @@ def logs_poll_cycle(cfg: Config, state: HopState, admin=None,
             # are not new user signals.
             if ts and state.last_probe_end_at and ts <= state.last_probe_end_at + 5:
                 continue
+            # A hung probe is still in flight inside 9Router until its
+            # 120 s timeout. Its late error row matches the probe model
+            # and lands inside this window; it is not a user wall.
+            if (ts and state.probe_late_error_until
+                    and ts <= state.probe_late_error_until
+                    and state.probe_late_error_model
+                    and str(rec.get("model", "")).strip()
+                    == state.probe_late_error_model):
+                log("info", "logs_probe_late_error_ignored",
+                    detail_id=rid, model=state.probe_late_error_model,
+                    ts=ts)
+                continue
             trigger = True
             # Details are newest first: keep the model of the newest error.
             if not newest_model:
@@ -1227,6 +1255,10 @@ def logs_poll_cycle(cfg: Config, state: HopState, admin=None,
                      "rerolling the egress before the probe")
         if newest_model:
             state.last_user_error_model = newest_model
+        if (state.probe_late_error_until
+                and now > state.probe_late_error_until):
+            state.probe_late_error_until = 0.0
+            state.probe_late_error_model = ""
         state.seen_error_ids = list(seen)[-50:]
         save_state(cfg.state_file, state)
         return trigger
@@ -1463,6 +1495,15 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
                 classification = "hang"
         if classification == "quota":
             classification = "limit"
+        if classification == "hang" and model_used:
+            # The probe timed out locally, but 9Router keeps the upstream
+            # request alive until its own 120 s timeout and only then
+            # writes an error row. Remember the model and window so that
+            # row is not mistaken for a new user wall after the hop.
+            state.probe_late_error_until = (
+                now + max(0, ROUTER_UPSTREAM_TIMEOUT_S - cfg.probe_timeout_s)
+                + 15)
+            state.probe_late_error_model = model_used
         if classification in ("ok", "limit") and model_used:
             last_working_model = model_used
         if classification == "ok":
