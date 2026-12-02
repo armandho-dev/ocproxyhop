@@ -52,6 +52,14 @@ if [ -n "${MASQUE_UPSTREAM_PROXY:-}" ]; then
   [ "$shim_ready" = "1" ] || fail "masque_shim is not listening on 127.0.0.1:${MASQUE_SHIM_PORT:-18081}"
 fi
 
+# A lock directory survives a container restart. The process that owned it
+# is gone, so the new control would refuse to repair for up to 30 minutes
+# while the tunnel is down. Only one container may use this state volume.
+if [ -d "$WARP_STATE_DIR/masque.lock" ]; then
+  rm -rf "$WARP_STATE_DIR/masque.lock" \
+    || log "WARNING: cannot clear stale masque.lock"
+fi
+
 # The front proxy reads this on every connection; write it before control starts.
 python3 "$OC_PROXYHOP_HOME/egress.py" write-upstreams "$MASQUE_SOCKS_PORT" >/dev/null \
   || fail "failed to write upstreams.json"
