@@ -62,13 +62,13 @@ func RunAutosetup(ctx context.Context, cfg config.Config) (int, AutosetupState) 
 	log.Printf("[autosetup] dashboard login ...")
 	if cfg.RouterPassword == "" {
 		return fail("login_failed", errors.New(
-			"ROUTER_PASSWORD kosong — auto-setup tidak bisa login dashboard 9Router. Isi ROUTER_PASSWORD di env/.env lalu restart container"))
+			"ROUTER_PASSWORD is empty; auto-setup cannot log in to the 9Router dashboard. Set ROUTER_PASSWORD in env/.env and restart the container"))
 	}
 	lowerPassword := strings.ToLower(cfg.RouterPassword)
-	for _, marker := range []string{"ganti-dengan", "changeme", "placeholder"} {
+	for _, marker := range []string{"changeme", "placeholder"} {
 		if strings.Contains(lowerPassword, marker) {
 			return fail("login_failed", errors.New(
-				"ROUTER_PASSWORD masih placeholder — ganti dengan password dashboard 9Router yang asli, lalu restart container"))
+				"ROUTER_PASSWORD is still a placeholder; set the real 9Router dashboard password and restart the container"))
 		}
 	}
 	if err := client.Login(ctx, cfg.RouterPassword); err != nil {
@@ -180,7 +180,7 @@ func RunAutosetup(ctx context.Context, cfg config.Config) (int, AutosetupState) 
 			lastErr = errors.New("all proxy URL candidates failed")
 		}
 		return fail("pool_test_failed", fmt.Errorf(
-			"test pool gagal untuk semua kandidat (%d). Pool dipertahankan aktif+strict+ter-bind (%s) supaya fail-closed, bukan direct. Error terakhir: %w",
+			"pool test failed for every candidate (%d). The pool is kept active+strict+bound (%s) so it fails closed instead of going direct. Last error: %w",
 			len(st.ProxyCandidates), RedactURL(primary.URL), lastErr))
 	}
 

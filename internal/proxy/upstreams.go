@@ -173,7 +173,7 @@ func (s *Store) Health() string {
 	return s.state.Health
 }
 
-// Candidates returns the non-dead upstreams for a provider. In v1 the only
+// Candidates returns the non-dead upstreams for a provider. The only
 // provider is masque, which has exactly one upstream.
 func (s *Store) Candidates(provider string) []Upstream {
 	now := time.Now()

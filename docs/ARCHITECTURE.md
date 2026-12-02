@@ -1,206 +1,150 @@
-# Arsitektur ocproxyhop (v1, WARP-only)
+# Architecture
 
-Dokumen ini menjelaskan komponen, alur data, dan batas desain. Prinsip
-utamanya: **hanya traffic OpenCode Free yang diproksikan**, **hanya WARP
-MASQUE yang menjadi egress**, dan **tidak ada fallback direct**.
+This document summarizes the components and data flow. The rules are simple:
+only OpenCode Free traffic is proxied, WARP MASQUE is the only egress, and there
+is no direct fallback.
 
-## 1. Bentuk sistem
+## Components
 
 ```
-┌──────────────────────────────────────────────────────────────────┐
-│ container ocproxyhop                                             │
-│                                                                  │
-│  supervisor Go                                                   │
-│   ├─ front proxy Go        :1080  SOCKS5 + HTTP CONNECT, auth     │
-│   ├─ egress (Python)       control :18080 (loopback)             │
-│   │    └─ usque            SOCKS5 127.0.0.1:40000 -> WARP        │
-│   ├─ autosetup Go          dashboard API 9Router                 │
-│   ├─ sync Go               model + header 9Router                │
-│   └─ guard Python          probe, hop, watchdog pool             │
-└──────────────────────────────────────────────────────────────────┘
-            ▲                                   │
-            │ CONNECT (hanya provider OpenCode) │ WARP MASQUE
-      9Router ori :20128                       ▼
-            ▲                              opencode.ai
-            │
-       tool klien
+container ocproxyhop
+  Go supervisor
+    Go front proxy        :1080   SOCKS5 + HTTP CONNECT, auth
+    Python egress         control :18080 (loopback)
+      usque               SOCKS5 127.0.0.1:40000 -> WARP
+    Go autosetup          9Router dashboard API
+    Go sync               models + headers in 9Router
+    Python guard          probe, hop, watchdog
 ```
 
-9Router tetap apa adanya. Integrasinya lewat fitur bawaan **Proxy Pools**
-dan **provider overrides**, bukan patch kode.
+9Router is not modified. Integration uses Proxy Pools and provider overrides.
 
-## 2. Startup
+## Startup
 
-1. Supervisor membuat/membaca secret yang hilang:
-   `proxy-pass` dan `hop-token` di volume state (0600).
-2. Child **egress** dijalankan. `entrypoint.sh`:
-   - menulis `upstreams.json` (satu upstream SOCKS5 `masque-1`),
-   - menulis `egress-state.json` dengan health `degraded` (registry burnt
-     dan epoch lama dipertahankan),
-   - menjalankan `control.py` di foreground.
-3. Child **front** dijalankan. Front sudah listen di `:1080`, tetapi
-   koneksi gagal selama tunnel belum sehat (fail-closed).
-4. `control.py` reconcile: cek proses usque dan trace `warp=on` lewat
-   SOCKS. Bila config belum ada (boot pertama), registrasi identitas WARP
-   baru. Bila tunnel mati, restart proses; setelah gagal beruntun,
-   registrasi identitas baru.
-5. Supervisor menunggu `/healthz` egress 200, lalu menjalankan
-   **autosetup**: discovery 9Router → login → pool `ocproxyhop`
-   (Active + Strict) → bind provider OpenCode → test pool → API key
-   guard → smoke.
-6. **Guard** dimulai, lalu **sync** model/header langsung sekali dan
-   diulang tiap interval.
+1. The supervisor creates `proxy-pass` and `hop-token` if they do not exist.
+2. The egress child writes `upstreams.json`, sets initial health to `degraded`,
+   then starts `control.py`.
+3. The front child listens on `:1080`, but connections fail while the tunnel is
+   not healthy.
+4. The reconciler checks the usque process and a `warp=on` trace. A missing
+   config is registered; a dead tunnel is restarted; repeated failures trigger
+   registration of a new identity.
+5. Once `/healthz` is healthy, autosetup creates the pool, binding, and guard API
+   key.
+6. The guard starts, then model/header sync runs once and repeats on its
+   interval.
 
-## 3. Alur koneksi OpenCode
+## Request flow
 
-1. Tool klien memanggil 9Router. 9Router memilih provider OpenCode Free.
-2. Karena provider itu punya `proxyPoolId`, 9Router membuka koneksi ke
-   pool `http://ocproxyhop:<pass>@ocproxyhop:1080`.
-3. Front proxy memeriksa auth, lalu membuka SOCKS5 ke
-   `127.0.0.1:40000` (usque) dan meneruskan target asli (hostname tetap
-   diteruskan; DNS diselesaikan di sisi egress).
-4. usque membawa paket lewat tunnel MASQUE ke WARP; egress keluar dari
-   alamat WARP (IPv6).
-5. Relay menutup tunnel bila **epoch** berubah (hop) atau idle 10 menit,
-   supaya koneksi lama tidak terus memakai IP lama.
-6. Saat egress melaporkan `degraded` (hop/repair), front menahan CONNECT
-   baru sampai `FRONT_GRACE_S` detik (default 20). Bila tunnel siap lebih
-   cepat request diteruskan; bila tidak, hasilnya tetap 502 fail-closed.
-   Stream yang sudah berjalan saat usque di-restart tetap terputus.
+1. A client calls 9Router and selects the OpenCode Free provider.
+2. 9Router connects to the pool at
+   `http://ocproxyhop:<pass>@ocproxyhop:1080`.
+3. The front proxy checks auth, opens SOCKS5 to usque, and forwards the target
+   hostname.
+4. usque carries packets over MASQUE; traffic leaves from the WARP address.
+5. The relay closes a tunnel when the epoch changes or the connection is idle
+   for 10 minutes.
+6. While health is `degraded`, the front proxy holds new CONNECTs for up to
+   `FRONT_GRACE_S` seconds. After that the request still fails with 502.
 
-Provider 9Router lain tidak punya `proxyPoolId`, jadi tetap direct.
-`strictProxy: true` berarti bila proxy gagal, request OpenCode Free
-gagal — bukan jatuh ke IP asli.
+Other providers have no `proxyPoolId`, so they stay direct. `strictProxy` makes
+a proxy failure return 502 instead of falling back to the real IP.
 
-## 4. Deteksi kuota dan hop
+## Quota detection and hop
 
-Sinyal utama:
+Signals:
 
-- **Polling request-details** dashboard 9Router. Error baru dari request
-  user memicu probe klasifikasi cepat.
-- **Probe berkala** ke `/v1/chat/completions` dengan model free yang
-  tersedia. Probe memakai kuota, jadi intervalnya adaptif (600 → 1800
-  detik) dan dibatasi 40/hari UTC.
+- Polling the dashboard request-details endpoint for new user errors.
+- Periodic probes to `/v1/chat/completions` using an available free model.
+  Probes consume quota, so the interval is adaptive and capped per UTC day.
 
-Klasifikasi penting:
+Main classifications:
 
-| Kelas | Arti | Aksi |
+| Class | Meaning | Action |
 |---|---|---|
-| `ok` | 200 | reset streak |
+| `ok` | 200 | reset the failure streak |
 | `limit` / `quota` | 429, `FreeUsageLimitError`, quota | hop |
-| `rate` | 429 generik / per-menit | tunggu, probe ulang, hop hanya bila bertahan |
-| `proxy` | `strictProxy` gagal | hop boleh, periksa pool |
-| `gate` | `FreeTierError` / khusus OpenCode | jangan hop |
-| `unavailable` | model mati | coba model free lain, jangan hop |
-| `auth` | 401/403 | jangan hop |
-| `upstream` | 5xx/timeout | backoff, jangan hop |
+| `rate` | generic 429 | wait, probe again |
+| `proxy` | Strict Proxy failure | hop, inspect the pool |
+| `gate` | `FreeTierError` | do not hop |
+| `unavailable` | model is down | try another free model |
+| `auth` | 401/403 | do not hop |
+| `upstream` | 5xx/timeout | back off |
 
-Hop (`POST /hop`, bearer `HOP_TOKEN`):
+Hop sequence:
 
-1. Backup `masque/config.json`; catat IP dan `/64` lama.
-2. `usque register -a` ke config staging. Tolak bila `/64` device sama
-   (kecuali percobaan terakhir).
-3. Pasang config baru, restart usque, trace lewat SOCKS.
-4. Sukses hanya bila trace `warp=on`/`plus`, IP baru berbeda `/64` dari
-   lama, dan bucket baru tidak ada di registry burnt.
-5. Tandai bucket lama burnt sampai `back_at` upstream atau reset ±01:05
-   UTC, naikkan **epoch**, simpan state.
-6. Gagal di langkah mana pun: kembalikan config lama dan restart usque.
+1. Back up the usque config and record the old IP.
+2. Register a new identity into a staging config.
+3. Install the config, restart usque, and verify through SOCKS.
+4. Success requires `warp=on`, a different `/64`, and a bucket that is not
+   marked burnt.
+5. Mark the old bucket burnt, increment the epoch, and save state.
+6. On failure, restore the old config and restart usque.
 
-Guard lalu probe ulang ±15 detik. Limit lagi = bucket baru spent; guard
-berburu hop berikutnya (maks 6, jeda 12 detik). Setelah 15 hop gagal
-beruntun ia pause 3 menit dan log alasannya.
+After a hop the guard probes again in about 15 seconds. If the limit reappears,
+the new bucket is treated as spent and the guard looks for another hop. After
+several consecutive failures it pauses.
 
-**Batas:** kuota free dihitung per blok egress (IPv6 `/64`, IPv4 per
-alamat). Hop tidak menolong bila semua bucket yang didapat sudah spent,
-atau bila limit sebenarnya terikat sesi/fingerprint. Tidak ada klaim
-bahwa rotasi IP pasti melewati limit.
+Free quota is counted per egress block: IPv6 per `/64`, IPv4 per address.
+Rotation does not help when every bucket obtained is already spent or the limit
+is tied to a session or fingerprint.
 
-## 5. Sinkron model dan header
+## Model and header sync
 
-Katalog upstream dibaca dari
-`https://opencode.ai/zen/v1/models` dengan header
-`x-opencode-client: desktop` dan User-Agent klien OpenCode (Cloudflare
-menolak request tanpa User-Agent). Request ini **direct** dan hanya membawa
-metadata, bukan traffic user; tujuannya supaya sync tetap jalan saat
-tunnel sedang dirotasi.
+The catalog is read from `https://opencode.ai/zen/v1/models` with
+`x-opencode-client: desktop` and the OpenCode client User-Agent. This request is
+direct and carries only metadata.
 
-Filter yang dipakai sama dengan resolver 9Router: id berakhiran `-free`
-atau `big-pickle`, dan `deepseek-v4-flash-free` dikecualikan karena sudah
-mati di upstream. Katalog kosong dianggap error (schema berubah / diblokir),
-bukan "semua model dihapus", supaya sync tidak menghapus baris yang masih
-valid.
+Filtering follows the 9Router resolver: ids ending in `-free` or equal to
+`big-pickle`. An empty catalog is an error, not an instruction to delete every
+model.
 
-Penulisan ke 9Router:
+Writes to 9Router:
 
-- Model ditulis lewat `POST /api/models/custom` (bukan catalog-sync).
-- Hanya baris `providerAlias: oc`, `type: llm` yang pernah ditambahkan
-  program ini yang dihapus. Baris buatan user tidak disentuh.
-- Header `x-opencode-client: desktop` ditulis lewat
-  `PUT /api/providers/opencode/overrides`, dengan mempertahankan override
-  lain milik user. Nama header dicocokkan tanpa membedakan huruf besar/kecil
-  supaya tidak muncul dua entri yang saling menimpa.
+- Models are written through `POST /api/models/custom`.
+- Only rows added by this program are removed.
+- Headers are written through `PUT /api/providers/opencode/overrides`, keeping
+  other user overrides.
 
-State kepemilikan disimpan di `<state>/opencode-sync.json`.
+Ownership state is stored in `<state>/opencode-sync.json`.
 
-## 6. Watchdog pool
+## Pool watchdog
 
-Setiap 300 detik guard login dashboard dan memeriksa:
+On each interval the guard logs in to the dashboard and checks:
 
-- pool ada dan Active,
-- `strictProxy` ON,
-- URL pool cocok dengan kredensial/host saat ini,
-- binding `providerStrategies.opencode.proxyPoolId` menunjuk pool ini.
+- the pool exists and is Active,
+- `strictProxy` is ON,
+- the pool URL matches,
+- the OpenCode provider binding points to this pool.
 
-Pool non-aktif atau strict mati = potensi bocor direct. Watchdog
-mengaktifkan ulang dan memperbaiki binding. Bila test pool tetap gagal
-sesudah hop, pool **tetap** Active + Strict: request gagal 502, bukan
-keluar direct.
+An inactive pool or disabled Strict Proxy is repaired. If the pool test still
+fails after a hop, the pool is left Active + Strict so requests fail with 502
+rather than leaving directly.
 
-## 7. State dan file runtime
+## Runtime state
 
-Semua di volume `/var/lib/ocproxyhop`:
+Everything lives in the `/var/lib/ocproxyhop` volume:
 
-| Path | Isi |
+| Path | Contents |
 |---|---|
-| `proxy-pass`, `hop-token` | secret front/control (0600) |
-| `warp/masque/config.json` | registrasi usque (jangan dicetak) |
-| `warp/masque/usque.log` | log tunnel |
-| `warp/upstreams.json` | dokumen upstream untuk front |
-| `warp/egress-state.json` | health, IP, epoch, registry burnt |
-| `guard/state.json` | state probe/burnt/hop guard |
-| `autosetup-state.json`, `guard-api-key.json` | hasil setup 9Router |
-| `opencode-sync.json` | baris model/header yang dikelola |
-| `supervisor-heartbeat` | healthcheck (tanpa password) |
+| `proxy-pass`, `hop-token` | front and control secrets |
+| `warp/masque/config.json` | usque registration |
+| `warp/masque/usque.log` | tunnel log |
+| `warp/upstreams.json` | upstream for the front proxy |
+| `warp/egress-state.json` | health, IP, epoch, burnt buckets |
+| `guard/state.json` | probe and hop state |
+| `autosetup-state.json`, `guard-api-key.json` | 9Router setup result |
+| `opencode-sync.json` | managed models and headers |
+| `supervisor-heartbeat` | healthcheck heartbeat |
 
-Registry burnt dibatasi 400 entri dan kedaluwarsa di reset harian.
-Epoch naik setiap hop/identitas baru; front memakainya untuk memutus
-tunnel lama.
+The epoch increases with every new identity; the front proxy uses it to close
+old tunnels.
 
-## 8. Kenapa WARP MASQUE
+## Limits
 
-- WARP memberi alamat egress yang bisa diperbarui dengan registrasi baru,
-  tanpa perlu VPN pihak ketiga.
-- MASQUE berjalan di userspace lewat `usque`; tidak perlu TUN,
-  `NET_ADMIN`, atau `--privileged`. Cocok untuk container biasa.
-- Default HTTP/3 (UDP/443). Untuk jaringan yang memblokir UDP, `usque`
-  bisa dipaksa HTTP/2 lewat TCP/443 (`MASQUE_HTTP2=1`). Bila jaringan
-  memaksa HTTP proxy, `masque_shim.py` menulis ulang CONNECT ke endpoint
-  MASQUE dan meneruskan lewat proxy tersebut.
-- Komponen lain (Tor, WireGuard/wgcf, proxy custom, multi-instance)
-  dihapus dari v1 karena menambah jalur yang sulit diverifikasi dan
-  menyamarkan kegagalan. Satu jalur yang gagal keras lebih aman.
-
-## 9. Risiko dan batas yang dinyatakan
-
-- Ini alat untuk melewati limit gratis; bisa melanggar ToS OpenCode.
-- WARP adalah layanan Cloudflare; ketersediaan dan kebijakannya di luar
-  kendali proyek ini.
-- API dashboard 9Router bisa berubah antar versi. Versi yang diuji:
-  0.5.123. Perubahan API membuat autosetup/sync/watchdog gagal keras;
-  chat tetap fail-closed.
-- `usque` ter-pin versi + SHA-256. Update manual, tidak auto-download.
-- Image tidak otomatis memberi jaminan `warp=on`; jaringan yang memblokir
-  UDP dan TCP 443 sekaligus tidak bisa dipakai.
-- Bukti runtime harus dilakukan di mesin dengan Docker + akses WARP;
-  repo ini hanya membuktikan unit test dan logika.
+- WARP is a Cloudflare service; availability and policy are outside this
+  project's control.
+- The 9Router dashboard API can change between versions. API changes make
+  autosetup, sync, or the watchdog fail hard; chat stays fail-closed.
+- `usque` is pinned by version and SHA-256 and is not downloaded automatically.
+- A network that blocks both UDP and TCP 443 cannot be used.

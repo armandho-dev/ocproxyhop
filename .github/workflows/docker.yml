@@ -1,8 +1,6 @@
 name: docker
 
-# Build + publish image ocproxyhop ke GHCR (ghcr.io/armandho-dev/...).
-# Repo private -> package GHCR private; pull di VM butuh
-# `docker login ghcr.io` dengan PAT read:packages (sekali saja).
+# Test, build, and publish the ocproxyhop-proxy image to GHCR.
 
 on:
   push:
@@ -37,11 +35,9 @@ jobs:
         run: |
           python3 -m py_compile warp-proxy/egress.py warp-proxy/control.py \
             warp-proxy/masque_shim.py guard/guard.py
-          sh -n warp-proxy/entrypoint.sh scripts/diagnose-egress.sh \
-            scripts/update-proxy.sh
+          sh -n warp-proxy/entrypoint.sh scripts/diagnose-egress.sh
 
   build:
-    # SATU image: ocproxyhop-proxy (front + WARP MASQUE egress + guard).
     needs: test
     runs-on: ubuntu-latest
     steps:

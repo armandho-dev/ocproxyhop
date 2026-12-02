@@ -1,280 +1,208 @@
 # ocproxyhop
 
-Proxy egress khusus **OpenCode Free** untuk **9Router ori** — tanpa fork,
-tanpa mengubah kode 9Router. Satu image headless yang saat start otomatis
-mendaftar sebagai Proxy Pool bawaan 9Router, mengikat pool itu hanya ke
-provider OpenCode Free, dan merotasi identitas **WARP MASQUE** saat kuota
-gratis per-IP habis.
+An egress proxy for the **OpenCode Free** provider in **9Router**. 9Router stays
+unmodified: this container uses its built-in **Proxy Pools** and **provider
+overrides** to route only OpenCode Free traffic through **WARP MASQUE**.
 
-Image: `ghcr.io/armandho-dev/ocproxyhop-proxy:latest` (private).
+Image: `ghcr.io/armandho-dev/ocproxyhop-proxy:latest`
 
-> ⚠️ **Peringatan jujur:** ini alat untuk mengakali limit gratis OpenCode
-> dengan rotasi IP egress. Itu bisa melanggar Terms of Service OpenCode dan
-> membuat akses/akun dibatasi. Jangan pakai untuk kerjaan yang tidak boleh
-> terganggu, dan jangan pakai dengan data perusahaan. Pakai atas risiko
-> sendiri.
+> This tool rotates egress IPs to work around OpenCode's free-tier quota. That
+> can violate OpenCode's Terms of Service and get your access restricted. Use it
+> at your own risk, and not for work that must stay available.
 
-## Arsitektur
+## How it works
 
 ```
-tool lo (OpenCode / Claude Code / dll)
-  -> 9Router ori :20128            (stack lo, tidak diubah)
-  -> provider OpenCode Free saja:
-       Proxy Pool "ocproxyhop"     http://ocproxyhop:<pass>@ocproxyhop:1080
-       strictProxy: true           (fail-closed)
+OpenCode / client
+  -> 9Router :20128
+       OpenCode Free provider -> Proxy Pool "ocproxyhop" (strict)
   -> container ocproxyhop
-       front proxy :1080           SOCKS5 + HTTP CONNECT, auth wajib
-       egress WARP MASQUE          usque -> Cloudflare WARP
+       front proxy :1080 (SOCKS5 + HTTP CONNECT, auth)
+       WARP MASQUE through usque
   -> opencode.ai
-  provider 9Router lain: direct, tidak lewat proxy ini
 ```
 
-Tidak ada fallback direct. Kalau tunnel WARP mati, koneksi OpenCode Free
-gagal (502), bukan diam-diam keluar dari IP asli.
+Other 9Router providers do not use this pool and stay direct. There is no
+direct fallback: if the WARP tunnel is unhealthy, OpenCode Free requests fail
+with 502.
 
-## Yang dilakukan container
-
-- **Auto-connect ke 9Router.** Menemukan container 9Router lewat Docker
-  socket, ikut network-nya, lalu login dashboard dan membuat/memperbaiki
-  Proxy Pool `ocproxyhop` (Active + Strict Proxy ON), mengikatnya hanya ke
-  provider **OpenCode Free**, dan membuat API key guard.
-- **WARP hanya lewat MASQUE.** `usque` registrasi identitas WARP, membuka
-  SOCKS5 lokal untuk front proxy. Reconcile loop menjaga proses tetap
-  hidup, memperbaiki tunnel mati, dan registrasi ulang setelah gagal
-  beruntun.
-- **Hop saat kuota habis.** Guard mendeteksi `429 FreeUsageLimitError`
-  (dari polling request-details dan probe), meminta `/hop`, lalu
-  memverifikasi egress baru benar-benar `warp=on` dan `/64`-nya berbeda
-  serta belum masuk daftar burnt.
-- **Sinkron katalog model.** Daftar model OpenCode Free di dashboard
-  9Router disamakan dengan katalog upstream
-  `https://opencode.ai/zen/v1/models`, dan header `x-opencode-client:
-  desktop` dipasang lewat provider overrides. Hanya baris yang pernah
-  ditambahkan program ini yang dihapus.
-- **Watchdog pool.** Pool + binding dicek tiap 5 menit; pool yang
-  terhapus/non-aktif/strictProxy mati/URL berubah/binding salah
-  diperbaiki supaya tidak ada jalur bocor direct.
+- **Autosetup.** Finds 9Router through the Docker socket, creates the
+  `ocproxyhop` pool (Active + Strict), binds it to the OpenCode Free provider,
+  and provisions a guard API key.
+- **Egress.** `usque` exposes a local SOCKS5 endpoint to WARP. A reconcile loop
+  keeps the process alive and registers a new identity after tunnel failures.
+- **Rotation.** The guard detects `429 FreeUsageLimitError`, requests a hop, and
+  verifies that the new egress is `warp=on` with a different IPv6 `/64`.
+- **Catalog sync.** Free model IDs and the `x-opencode-client` header are kept
+  in sync with the upstream OpenCode catalog.
+- **Watchdog.** Pool state, Strict Proxy, and the provider binding are checked
+  periodically so a proxy failure cannot silently become a direct path.
 
 ## Quick start
 
-### 1. Portainer (jalur utama)
+Requirements:
 
-Panduan lengkap: **[PORTAINER.md](PORTAINER.md)**. Ringkas:
-
-1. Portainer → Registries → Custom: `ghcr.io`, user `armandho-dev`,
-   password = PAT GitHub scope `read:packages`.
-2. Stacks → Add stack → Web editor: paste
-   [`docker-compose.portainer.yml`](docker-compose.portainer.yml).
-3. Isi env `ROUTER_PASSWORD` (password dashboard 9Router lo). Sisanya
-   default.
-4. Deploy. Container mencari 9Router lewat Docker socket dan gabung ke
-   network-nya; stack 9Router tidak perlu diubah.
-5. Di dashboard 9Router: **Providers → OpenCode Free → Connect** (sekali).
-
-Prasyarat: 9Router sudah jalan di Docker yang sama, container bernama
-`9router`, port 20128. Bila password dashboard masih default `123456`,
-ganti dulu di dashboard — 9Router memaksa ganti password default untuk
-akses remote.
-
-### 2. Build lokal
+- 9Router runs in Docker with container name `9router` on port `20128`.
+- The 9Router dashboard password is no longer the default.
+- The Docker socket is available, or the published port `1080` is reachable
+  from 9Router.
 
 ```bash
-cp .env.proxy.example .env     # isi ROUTER_PASSWORD
-docker compose -f docker-compose.proxy.yml up -d --build
-docker compose -f docker-compose.proxy.yml logs -f
+cp .env.example .env
+# set ROUTER_PASSWORD
+docker login ghcr.io   # package is private; use a PAT with read:packages
+docker compose pull
+docker compose up -d
+docker compose logs -f
 ```
 
-Log sehat kira-kira: `egress_health healthy` → autosetup `ready` →
-`watchdog_ok`. `PROXY_PASS` dan `HOP_TOKEN` boleh kosong; keduanya dibuat
-otomatis dan disimpan di volume `ocproxyhop-state`. Port 1080 juga
-dipublish ke host sebagai fallback bila Docker socket tidak bisa dipakai.
+Once egress is healthy, open the 9Router dashboard and connect the
+**OpenCode Free** provider once. The pool and binding are created automatically.
 
-### 3. Image GHCR tanpa Portainer
+Portainer: add the `ghcr.io` registry with a `read:packages` PAT, then
+**Stacks -> Add stack**, paste `docker-compose.yml`, set `ROUTER_PASSWORD`, and
+deploy.
+
+Local build:
 
 ```bash
-docker login ghcr.io             # PAT read:packages, sekali saja
-cp .env.proxy.example .env       # isi ROUTER_PASSWORD
-docker compose -f docker-compose.portainer.yml up -d
+docker build -f proxy-image/Dockerfile \
+  -t ghcr.io/armandho-dev/ocproxyhop-proxy:local .
+OC_IMAGE_TAG=local docker compose up -d
 ```
 
-## Cara kerja hop (dan batasnya)
+## Configuration
 
-- **Kuota OpenCode dihitung per blok egress.** IPv6 dihitung per `/64`,
-  IPv4 per alamat, dan reset harian sekitar 01:05 UTC. Hop hanya menolong
-  kalau mendarat di bucket yang belum spent hari itu.
-- Guard menyimpan **registry burnt** per `/64` sampai `back_at` dari
-  upstream atau reset berikutnya. Kandidat burnt ditolak; kalau limit
-  muncul lagi sesudah hop sukses, guard berburu hop berikutnya (maks 6
-  per siklus, jeda 12 detik) lalu berhenti 3 menit setelah 15 hop gagal.
-- Setelah hop, guard probe ulang ±15 detik untuk memastikan egress baru
-  tidak langsung kena limit. Request yang sudah gagal **tidak di-retry**
-  oleh guard; hop menolong request berikutnya.
-- Front proxy menahan CONNECT baru sampai `FRONT_GRACE_S` detik (default
-  20) saat egress melaporkan degraded/rotating. Kalau tunnel siap lebih
-  cepat, request langsung diteruskan; kalau tidak, request tetap gagal
-  tertutup (502) dan tidak pernah direct. Koneksi yang sedang streaming
-  saat usque di-restart tetap terputus dan harus diulang.
-- Probe berkala default 600 detik, memanjang sampai 1800 detik saat sehat,
-  dengan anggaran 40 probe/hari UTC. Probe memakai kuota, jadi intervalnya
-  sengaja longgar.
-- Pool yang non-aktif atau strictProxy mati adalah kebocoran direct.
-  Watchdog mengaktifkan ulang dan mempertahankan mode fail-closed walau
-  perbaikan gagal.
-- **Tidak ada jaminan lolos limit.** Kalau semua bucket yang didapat sudah
-  spent, atau limit ternyata terikat hal lain (session/fingerprint),
-  rotasi IP tidak menyelesaikannya. Guard akan berhenti dan log alasannya.
+Every variable is listed in `.env.example`. The ones changed most often:
 
-## Konfigurasi
-
-Variabel utama (lengkapnya di `.env.proxy.example` dan komentar compose):
-
-| Variabel | Default | Keterangan |
+| Variable | Default | Description |
 |---|---|---|
-| `ROUTER_BASE` | `http://9router:20128` | Alamat 9Router; discovery Docker mencoba network-nya lalu `host.docker.internal` |
-| `ROUTER_PASSWORD` | — | Password dashboard 9Router; wajib untuk autosetup, sync, dan watchdog |
-| `AUTOSETUP_ENABLED` | `true` | `false` = buat pool manual; lihat mode manual |
-| `NINE_ROUTER_API_KEY` | dibuat otomatis | API key guard; wajib diisi pada mode manual |
-| `PROXY_USER` / `PROXY_PASS` | `ocproxyhop` / otomatis | Kredensial front proxy (masuk URL pool) |
-| `HOP_TOKEN` | otomatis | Bearer token control `/hop`; disimpan di volume |
-| `PROXY_HOST` / `HOST_IP` | — | Paksa host di URL pool; kosong = auto-discovery |
-| `PROXY_URL` | — | URL pool lengkap; isi bila port publish host bukan 1080 |
-| `FRONT_GRACE_S` | `20` | Tahan CONNECT baru selama hop/repair (detik); `0` = mati |
-| `DOCKER_DISCOVERY` / `DOCKER_GID` | `true` / `999` | Akses Docker socket; isi GID host bila beda |
-| `PROXY_PUBLISH_ADDR` / `PROXY_PUBLISH_PORT` | `0.0.0.0` / `1080` | Port fallback ke host |
-| `MASQUE_HTTP2` | — | `1` = MASQUE lewat TCP/443 (jaringan blokir UDP) |
-| `MASQUE_UPSTREAM_PROXY` | — | `http://host:port` bila jaringan memaksa HTTP proxy |
-| `MASQUE_INSECURE` | — | `1` = matikan pinning TLS (hanya jaringan intersepsi tepercaya) |
-| `OPENCODE_SYNC_ENABLED` | `true` | Sinkron model free + header ke 9Router |
-| `OPENCODE_SYNC_INTERVAL_S` | `21600` | Interval sync (detik); minimum efektif 5 menit |
-| `PROBE_ENABLED` / `PROBE_INTERVAL_S` | `true` / `600` | Probe guard dan interval dasar |
-| `PROBE_DAILY_BUDGET` | `40` | Batas probe periodik per hari UTC (`0` = tanpa batas) |
-| `WATCHDOG_ENABLED` / `WATCHDOG_INTERVAL_S` | `true` / `300` | Verifikasi pool + binding |
-| `OC_IMAGE_TAG` | `latest` | Tag image GHCR (isi SHA sebelumnya untuk rollback) |
+| `ROUTER_BASE` | `http://9router:20128` | 9Router dashboard address |
+| `ROUTER_PASSWORD` | empty | Dashboard password; required for auto mode |
+| `AUTOSETUP_ENABLED` | `true` | `false` = configure the pool manually |
+| `NINE_ROUTER_API_KEY` | empty | 9Router API key for the guard in manual mode |
+| `DOCKER_GID` | `999` | Docker group ID on the host |
+| `PROXY_PASS` | generated | Front proxy password, stored in the state volume |
+| `HOP_TOKEN` | generated | Bearer token for the control `/hop` endpoint |
+| `PROXY_URL` | empty | Full pool URL when auto-discovery picks the wrong host |
+| `PROXY_PUBLISH_ADDR` / `PROXY_PUBLISH_PORT` | `0.0.0.0` / `1080` | Host fallback for the front proxy |
+| `FRONT_GRACE_S` | `20` | Hold new CONNECTs during hop/repair; `0` = disabled |
+| `MASQUE_HTTP2` | empty | `1` = MASQUE over TCP/443 |
+| `MASQUE_UPSTREAM_PROXY` | empty | `http://host:port` for networks with a forced HTTP proxy |
+| `MASQUE_INSECURE` | empty | `1` = disable TLS pinning; trusted networks only |
+| `OPENCODE_SYNC_ENABLED` | `true` | Sync free models and header |
+| `OPENCODE_SYNC_INTERVAL_S` | `21600` | Sync interval; minimum effective 5 minutes |
+| `PROBE_INTERVAL_S` / `PROBE_DAILY_BUDGET` | `600` / `40` | Guard probe interval and UTC daily budget |
+| `WATCHDOG_INTERVAL_S` | `300` | Pool and binding verification interval |
+| `OC_IMAGE_TAG` | `latest` | Image tag; use a previous SHA to roll back |
 
-Secret tidak boleh di-commit. `.env`, isi volume state (identitas WARP,
-token, kredensial), dan API key 9Router adalah data sensitif.
-
-## Mode manual (tanpa auto-connect)
-
-Set `AUTOSETUP_ENABLED=false` dan isi `NINE_ROUTER_API_KEY`, lalu buat
-pool sendiri di dashboard 9Router → **Proxy Pools → Add**:
-
-- Name: `ocproxyhop`, Type: `http`
-- Proxy URL: `http://ocproxyhop:<PROXY_PASS>@ocproxyhop:1080`
-  (host = nama container setelah auto-join; bila memakai fallback publish,
-  ganti dengan IP host + port publish)
-- No Proxy: `localhost,127.0.0.1,.internal`
-- **Active: ON, Strict Proxy: ON** (default form OFF — wajib dinyalakan)
-- **Test** harus 200 → bind pool hanya ke provider **OpenCode Free**
-
-Password auto-generate ada di volume:
-`docker exec ocproxyhop cat /var/lib/ocproxyhop/proxy-pass`.
-Watchdog tetap butuh `ROUTER_PASSWORD`; tanpa itu set
-`WATCHDOG_ENABLED=false`.
-
-## Operasional
+Manual mode: set `AUTOSETUP_ENABLED=false` and `NINE_ROUTER_API_KEY`, then
+create the pool in 9Router with URL
+`http://ocproxyhop:<PROXY_PASS>@ocproxyhop:1080`, No Proxy
+`localhost,127.0.0.1,.internal`, Active ON, Strict Proxy ON. Bind the pool only
+to OpenCode Free. Read the generated password from the container:
 
 ```bash
-# status egress + IP + daftar burnt (token dibaca dari volume)
+docker exec ocproxyhop cat /var/lib/ocproxyhop/proxy-pass
+```
+
+## Operations
+
+```bash
+# egress status
 docker exec ocproxyhop sh -c \
   'curl -s -H "Authorization: Bearer $(cat /var/lib/ocproxyhop/hop-token)" \
    http://127.0.0.1:18080/status'
 
-# hop manual
+# manual hop
 docker exec ocproxyhop sh -c \
   'curl -s -X POST http://127.0.0.1:18080/hop \
    -H "Authorization: Bearer $(cat /var/lib/ocproxyhop/hop-token)" \
    -H "Content-Type: application/json" -d "{\"reason\":\"manual\"}"'
 
-# cek warp=on lewat front proxy
+# verify WARP egress
 docker exec ocproxyhop sh -c \
   'curl -s -x http://127.0.0.1:1080 \
-   -U "$PROXY_USER:$PROXY_PASS" \
+   -U "ocproxyhop:$(cat /var/lib/ocproxyhop/proxy-pass)" \
    https://www.cloudflare.com/cdn-cgi/trace' | grep -E 'warp=|ip='
 
-# diagnosis lengkap (host atau container)
+# diagnostics
 ./scripts/diagnose-egress.sh
 ./scripts/diagnose-egress.sh docker
 ```
 
-Token dan password tersimpan di `/var/lib/ocproxyhop/hop-token` dan
-`/var/lib/ocproxyhop/proxy-pass` (0600). `/healthz` sengaja tidak
-di-log agar healthcheck Docker tidak membanjiri log.
+Update the image:
 
-## Update
+```bash
+docker compose pull
+docker compose up -d
+```
 
-- **Portainer / GHCR:** stack → *Update the stack* + centang *Re-pull
-  image* (atau `docker compose -f docker-compose.portainer.yml pull`).
-  Rollback: set `OC_IMAGE_TAG` ke tag SHA sebelumnya.
-- **Build lokal:** `./scripts/update-proxy.sh` — build ulang, recreate,
-  verifikasi pool, rollback otomatis ke image `:prev` bila gagal.
-  `--check-versions` membandingkan pin `usque` dengan rilis upstream.
-- **9Router:** update di stack terpisah. Sesudahnya jalankan
-  `update-proxy.sh` atau autosetup sekali untuk memastikan API pool masih
-  cocok. Versi yang diuji: **0.5.123**. Bila API berubah, verifikasi gagal
-  keras dan chat tetap fail-closed (502), bukan bocor direct.
+Roll back by setting `OC_IMAGE_TAG` to a previous SHA and deploying again.
 
 ## Troubleshooting
 
-- **Pool test gagal / chat 502.** Egress belum sehat atau
-  `ROUTER_PASSWORD` salah. 502 dengan strictProxy adalah perilaku benar.
-  Cek `docker logs ocproxyhop` dan `./scripts/diagnose-egress.sh docker`.
-- **`warp=off` / tunnel tidak naik.** Jaringan memblokir UDP. Set
-  `MASQUE_HTTP2=1` (TCP/443). Bila jaringan memaksa HTTP proxy, isi
-  `MASQUE_UPSTREAM_PROXY=http://host:port`.
-- **429 terus sesudah hop.** Bucket baru juga spent; guard berburu sendiri
-  sampai batas lalu pause. Kalau `back_at` sama persis di beberapa egress,
-  limit bukan murni per-IP — tunggu reset atau mulai sesi baru.
-- **Model free tidak muncul / daftar basi.** Sync butuh
-  `ROUTER_PASSWORD` dan akses keluar ke `opencode.ai`. Cek log
-  `[opencode-sync]`; interval default 6 jam. Sync hanya mengelola baris
-  yang ditambahkannya sendiri.
-- **Container restart loop.** Biasanya 9Router belum sehat, atau
-  socket/GID Docker salah. Autosetup retry otomatis. Bila memakai
-  fallback publish, pastikan port 1080 terjangkau dari 9Router.
-- **`mustChangePassword`.** Ganti password default 9Router dulu lewat
-  dashboard lokal, lalu isi password baru di `ROUTER_PASSWORD`.
+- **502 or a failed pool test.** Egress is not healthy yet, or
+  `ROUTER_PASSWORD` is wrong. A 502 with Strict Proxy is correct behavior. Check
+  `docker logs ocproxyhop` and run the diagnostics.
+- **Tunnel does not come up, or `warp=off`.** The network blocks UDP. Set
+  `MASQUE_HTTP2=1`. If the network forces an HTTP proxy, set
+  `MASQUE_UPSTREAM_PROXY`.
+- **429 returns after a hop.** The new bucket is already spent. The guard marks
+  the old bucket, looks for another egress, and pauses after repeated failures.
+  The quota usually resets around 01:05 UTC.
+- **Free models are missing.** Sync needs `ROUTER_PASSWORD` and outbound access
+  to `opencode.ai`. Check the `[opencode-sync]` logs.
+- **Container restarts repeatedly.** Usually 9Router is not healthy yet or the
+  Docker GID is wrong. With the published-port fallback, make sure port `1080`
+  is reachable from 9Router.
 
-## Status tes
+## Development
 
-Saat ini: **51 unit test Go** (`go test ./...`) dan **93 unit test
-Python** (`python3 -m unittest discover -s tests`) hijau, plus `go vet`.
-Tes mencakup front proxy SOCKS5/HTTP CONNECT/auth/relay/epoch, supervisor,
-autosetup 9Router, sync model/header, guard/klasifikasi/hop, watchdog,
-egress MASQUE (hop/rollback/repair), dan shim CONNECT.
-
-Yang **belum** diverifikasi ulang di mesin ini: build image Docker dan
-rantai live 9Router → front → WARP → opencode.ai. Repo ini tidak punya
-Docker/IPv6 lokal. Bukti runtime sebelumnya (9Router 0.5.123, MASQUE
-`warp=on`, hop `/64`, pool auto-register) berasal dari implementasi
-sebelum penyederhanaan; kode WARP-only ini wajib diuji ulang sekali di
-container. Checklist dan detail: [TEST-REPORT.md](TEST-REPORT.md).
-
-## Struktur repo
-
-```
-ocproxyhop/
-├── cmd/ocproxyhop/               # entrypoint Go: supervisor, front, autosetup
-├── internal/                     # config, discovery, router, proxy, supervisor, state
-├── warp-proxy/                   # egress MASQUE, control hop, shim, entrypoint
-├── guard/                        # probe, klasifikasi limit, hop, watchdog
-├── proxy-image/Dockerfile        # satu-satunya image
-├── docker-compose.portainer.yml  # produksi: paste ke Portainer
-├── docker-compose.proxy.yml      # build lokal
-├── scripts/                      # diagnose + update
-├── examples/                     # config OpenCode + autoupdate
-├── tests/                        # unit test Python
-├── docs/ARCHITECTURE.md
-├── PORTAINER.md
-└── TEST-REPORT.md
+```bash
+gofmt -l cmd internal
+go vet ./...
+go test ./...
+python -m unittest discover -s tests
+python -m py_compile warp-proxy/egress.py warp-proxy/control.py \
+  warp-proxy/masque_shim.py guard/guard.py
+sh -n warp-proxy/entrypoint.sh scripts/diagnose-egress.sh
 ```
 
-## Lisensi & atribusi
+The unit tests need neither Docker nor network access. The image build and the
+live 9Router -> WARP -> opencode.ai path must be verified in an environment with
+WARP access.
 
-Teknik rotasi egress diadaptasi dari [openhop](https://openhop.cfd) (MIT):
-rotasi identitas, verifikasi egress, probe, dan blacklist bucket burnt.
-Bagian yang terikat OpenCode Desktop lokal tidak dipakai karena tidak ada
-padanannya di jalur API 9Router. 9Router adalah proyek `decolua/9router`
-(MIT), dipakai apa adanya. Binary `usque` (`Diniboy1123/usque`) ter-pin
-versi + SHA-256. ocproxyhop tidak berafiliasi dengan OpenCode, Cloudflare,
-atau 9Router.
+Layout:
+
+```
+cmd/ocproxyhop/        supervisor, front proxy, autosetup
+internal/              config, discovery, router, proxy, state
+warp-proxy/            MASQUE egress, control hop, shim
+guard/                 probe, limit classification, hop, watchdog
+proxy-image/           Dockerfile
+scripts/               diagnostics
+examples/              sample OpenCode config
+tests/                 Python unit tests
+```
+
+## Security and limits
+
+- Mounting the Docker socket gives the container access to the host Docker API.
+  If that is not acceptable, set `DOCKER_DISCOVERY=false`, remove the mount, and
+  use the published-port fallback.
+- Restrict port `1080` to `127.0.0.1` or a firewall when it is only used by one
+  host.
+- IP rotation is not a guarantee. If every bucket is already spent, or the limit
+  is tied to a session or fingerprint, a hop will not help.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+## Credits
+
+The rotation approach is adapted from [openhop](https://openhop.cfd) (MIT).
+9Router is [decolua/9router](https://github.com/decolua/9router) (MIT). The
+[usque](https://github.com/Diniboy1123/usque) binary is pinned by version and
+SHA-256. This project is not affiliated with OpenCode, Cloudflare, or 9Router.

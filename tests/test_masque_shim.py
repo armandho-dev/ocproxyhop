@@ -51,8 +51,8 @@ class TestShimPure(unittest.TestCase):
 
 
 class TestShimRelay(unittest.TestCase):
-    """Shim nyata: CONNECT cloudflareaccess.com harus diteruskan ke
-    upstream sebagai CONNECT 162.159.198.2:443, lalu byte relay jalan."""
+    """Real shim: a CONNECT to cloudflareaccess.com must be forwarded
+    upstream as CONNECT 162.159.198.2:443, then the byte relay runs."""
 
     def test_relay_rewrites_and_tunnels(self):
         seen = {}
@@ -99,7 +99,7 @@ class TestShimRelay(unittest.TestCase):
 
         threading.Thread(target=up_loop, daemon=True).start()
 
-        # Shim dengan config endpoint 162.159.198.2.
+        # Shim with a config endpoint of 162.159.198.2.
         tmp = tempfile.mkdtemp()
         cfg = os.path.join(tmp, "config.json")
         with open(cfg, "w", encoding="utf-8") as f:

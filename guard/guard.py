@@ -1,47 +1,40 @@
 #!/usr/bin/env python3
-"""ocproxyhop guard — pengawas limit OpenCode Free lewat 9Router.
+"""ocproxyhop guard: watches OpenCode Free limits through 9Router.
 
-Cara kerja (dan batasannya, jujur):
-  Guard TIDAK bisa melihat request user secara real-time, karena 9Router
-  ori tidak kita fork dan tidak ada hook event yang diekspos ke luar.
-  Sinyal yang tersedia: PROBE berkala dan polling request-details
-  dashboard 9Router. Guard mengirim satu request kecil ke 9Router
-  /v1/chat/completions dengan model OpenCode Free. Kalau responnya
-  menunjukkan limit (HTTP 429 / "free limit" / quota), guard meminta
-  control endpoint internal melakukan hop (registrasi identitas WARP
-  MASQUE baru), lalu probe ulang untuk memverifikasi egress baru.
+How it works, and its limits:
+  The guard cannot see user requests in real time. 9Router is not forked
+  and exposes no event hook. The available signals are periodic probes
+  and polling the 9Router request-details endpoint. A probe is a small
+  request to /v1/chat/completions using an OpenCode Free model. If the
+  response indicates a limit (HTTP 429 / "free limit" / quota), the guard
+  asks the internal control endpoint for a hop (a new WARP MASQUE
+  identity), then probes again to verify the new egress.
 
-  Konsekuensi probe: probe itu sendiri memakai kuota gratis. Karena itu
-  interval default dibuat longgar (600 detik) dan bisa dimatikan
-  (PROBE_ENABLED=false) kalau user lebih suka hop manual:
+  Probes consume free quota. The default interval is therefore loose
+  (600 seconds) and can be disabled with PROBE_ENABLED=false if manual
+  hops are preferred:
       docker exec ocproxyhop sh -c \\
         'curl -X POST http://127.0.0.1:18080/hop \\
          -H "Authorization: Bearer $(cat /var/lib/ocproxyhop/hop-token)"'
 
-Klasifikasi respon probe:
-  - ok        : HTTP 200 -> tidak ada aksi, reset penghitung gagal.
-  - limit     : HTTP 429 / FreeUsageLimitError / quota
-                -> picu hop (dengan cooldown + backoff + batas gagal).
-  - proxy     : "Proxy required but failed (strictProxy=true)"
-                -> hop boleh dicoba (bisa memulihkan tunnel mati),
-                   tapi periksa juga pool di dashboard.
-  - gate      : FreeTierError / "can only be used from within OpenCode"
-                -> rotasi IP tidak memperbaiki; log error, JANGAN hop.
+Probe classification:
+  - ok         : HTTP 200 -> no action, reset the failure counter.
+  - limit      : HTTP 429 / FreeUsageLimitError / quota
+                 -> hop (with cooldown, backoff, and a failure cap).
+  - proxy      : "Proxy required but failed (strictProxy=true)"
+                 -> a hop may recover a dead tunnel; also inspect the pool.
+  - gate       : FreeTierError / "can only be used from within OpenCode"
+                 -> IP rotation cannot fix this; log an error, do not hop.
   - unavailable: HTTP 400/404 "Model is unavailable" /
-                ModelProtocolUnsupported / model tidak ditemukan
-                -> model itu sedang tidak bisa dipakai; coba model
-                   free berikutnya (dan varian stream:true), JANGAN hop.
-                   (Lineup model free berputar: model default lama
-                   bisa mati sewaktu-waktu — terverifikasi 2026-12-01,
-                   oc/deepseek-v4-flash-free membalas 400 unavailable
-                   dan tidak ada lagi di /v1/models.)
-  - auth      : HTTP 401/403 -> masalah API key/password, JANGAN hop.
-  - upstream  : HTTP 5xx / timeout / error jaringan -> backoff, JANGAN hop
-                (hop tidak memperbaiki server yang down).
-  - unknown   : lainnya -> log saja, jangan hop.
+                 ModelProtocolUnsupported / model not found
+                 -> the model is unusable right now; try the next free
+                    model (and the stream:true variant), do not hop.
+  - auth       : HTTP 401/403 -> API key/password problem, do not hop.
+  - upstream   : HTTP 5xx / timeout / network error -> back off, do not hop.
+  - unknown    : anything else -> log only, do not hop.
 
-Hanya stdlib. Tidak ada secret yang di-hardcode: API key 9Router dan
-token hop dibaca dari environment.
+Standard library only. No secrets are hardcoded: the 9Router API key and
+hop token are read from the environment.
 """
 
 from __future__ import annotations
@@ -55,7 +48,7 @@ import urllib.request
 from dataclasses import dataclass, field
 
 # --------------------------------------------------------------------------
-# Konfigurasi (semua dari env, lihat .env.proxy.example)
+# Configuration (all from env, see .env.example)
 # --------------------------------------------------------------------------
 
 
@@ -63,60 +56,53 @@ from dataclasses import dataclass, field
 class Config:
     router_base: str = "http://9router:20128"
     router_api_key: str = ""
-    # Kosong = auto-discover dari /v1/models tiap siklus probe, dengan
-    # fallback antar-model (lihat probe_with_fallback). Diisi hanya bila
-    # user mau memprioritaskan satu model tertentu.
+    # Empty = discover from /v1/models on every probe cycle, with
+    # fallback across models (see probe_with_fallback). Set this only
+    # to prefer one specific model.
     probe_model: str = ""
     probe_enabled: bool = True
     probe_interval_s: int = 600
-    # Probe lewat jalur proxy yang hang bisa memakan ~70 dtk di sisi
-    # 9Router/wreq-js (teramati di uji VM 2026-12-01); 120 dtk memberi
-    # ruang supaya vonis proxy/limit sempat kembali, bukan timeout lokal.
+    # A probe through a hung proxy can take ~70s in 9Router/wreq-js;
+    # 120s leaves room for a proxy/limit verdict instead of a local timeout.
     probe_timeout_s: int = 120
     hop_url: str = "http://127.0.0.1:18080/hop"
     hop_token: str = ""
     hop_timeout_s: int = 480
-    cooldown_s: int = 75          # jeda minimum antar hop (dari zen_guard openhop)
-    backoff_s: int = 180          # jeda setelah hop gagal / upstream error
-    max_failed_hops: int = 15     # batas hop gagal beruntun sebelum berhenti
+    cooldown_s: int = 75          # minimum seconds between hops
+    backoff_s: int = 180          # delay after a failed hop / upstream error
+    max_failed_hops: int = 15     # consecutive failed hops before stopping
     health_interval_s: int = 30
-    # ip_probe: setelah hop, probe lagi cepat untuk memverifikasi egress
-    # baru tidak spent — bukan menunggu interval penuh 600 dtk.
-    # openhop memprobe segera sesudah rotasi (jeda ~3 dtk untuk tunnel
-    # lama tertutup); 15 dtk memberi ruang tunnel baru settle.
+    # After a hop, probe quickly to verify the new egress is not spent
+    # instead of waiting the full interval. 15s lets the new tunnel settle.
     reprobe_after_hop_s: int = 15
-    # Egress spent yang kuotanya kembali dalam jendela ini ditunggu,
-    # bukan dilewati (openhop WAIT_FOR_BACK_SECONDS=150).
+    # An egress whose quota returns within this window is waited for,
+    # not abandoned.
     wait_for_back_s: int = 150
-    # Limit yang muncul lagi dalam jendela ini sesudah hop sukses =
-    # egress baru ternyata spent ("rewall"): cooldown dipersingkat ke
-    # hunt_gap supaya perburuan alamat berikutnya cepat
-    # (openhop REWALL_SECONDS=180, HUNT_GAP_SECONDS=12).
+    # A limit that returns within this window after a successful hop
+    # means the new egress is spent ("rewall"): shorten the cooldown to
+    # hunt_gap so the next address hunt starts quickly.
     rewall_s: int = 180
     hunt_gap_s: int = 12
-    max_hunt_hops: int = 6       # hop maks per siklus perburuan
-    hunt_settle_s: int = 3       # jeda settle tunnel baru sebelum reprobe
-    # v4: probe adaptif + anggaran harian. Probe adalah request chat
-    # asli dan ikut mengonsumsi kuota bucket (openhop membatasi
-    # ip_probe 40/hari). Interval dasar memanjang saat sehat
-    # (ok_streak) sampai probe_interval_max_s, dan jumlah probe
-    # per hari UTC dibatasi probe_daily_budget (0 = tanpa batas).
+    max_hunt_hops: int = 6       # max hops per hunt cycle
+    hunt_settle_s: int = 3       # settle time before re-probing a new tunnel
+    # Adaptive probing and a daily budget. A probe is a real chat request
+    # and consumes bucket quota. The base interval grows while healthy
+    # (ok_streak) up to probe_interval_max_s, and the number of probes per
+    # UTC day is capped by probe_daily_budget (0 = unlimited).
     probe_interval_max_s: int = 1800
     probe_daily_budget: int = 40
-    # v4: watchdog Proxy Pool 9Router. Pool yang ter-deactivate
-    # (test gagal) membuat binding bocor direct diam-diam —
-    # strictProxy hanya melindungi saat pool isActive:true
-    # (terverifikasi live v2). Watchdog memverifikasi + memperbaiki
-    # pool/binding berkala lewat API dashboard 9Router.
+    # 9Router Proxy Pool watchdog. A pool deactivated by a failed test
+    # makes the binding leak directly: strictProxy only protects while
+    # the pool is active. The watchdog verifies and repairs the pool and
+    # binding periodically through the dashboard API.
     watchdog_enabled: bool = True
     watchdog_interval_s: int = 300
-    # v4: polling request-details 9Router sebagai pemicu probe cepat.
-    # Record error user baru -> probe klasifikasi segera (deteksi
-    # wall ~35 dtk, bukan 600). API me-redact body error, jadi logs
-    # hanya pemicu — probe yang membedakan 429/502/403.
+    # Polling 9Router request-details as a fast probe trigger. A new user
+    # error record triggers an immediate classification probe. The API
+    # redacts error bodies, so the poll is only a trigger.
     logs_poll_enabled: bool = True
     logs_poll_interval_s: int = 20
-    router_password: str = ""     # password dashboard (INITIAL_PASSWORD)
+    router_password: str = ""     # dashboard password (INITIAL_PASSWORD)
     pool_name: str = "ocproxyhop"
     expected_proxy_url: str = ""  # http://user:pass@ocproxyhop:1080
     state_file: str = "/var/lib/ocproxyhop/guard/state.json"
@@ -167,16 +153,16 @@ class Config:
 
 
 # --------------------------------------------------------------------------
-# Klasifikasi respon (murni, mudah diuji)
+# Response classification (pure, easy to test)
 # --------------------------------------------------------------------------
 
-# Kelas QUOTA (kuota free harian habis -> hop): penanda kuat spesifik
-# free/quota, termasuk pola wall zen_guard openhop (credits exhausted,
-# resource_exhausted, exceeded your current quota, free-tier usage
-# limit, usage limit reached). Kelas RATE (pembatas per-menit generik
-# -> tunggu + probe ulang, hop hanya bila bertahan): pola rate tanpa
-# penanda free. "limit" dipertahankan sebagai nama kelas quota untuk
-# kompatibilitas verdict lama; "quota" diterima sebagai alias.
+# QUOTA class (daily free quota exhausted -> hop): strong free/quota markers,
+# including the wall patterns seen in practice (credits exhausted,
+# resource_exhausted, exceeded your current quota, free-tier usage limit,
+# usage limit reached). RATE class (generic per-minute limiter -> wait and
+# probe again, hop only if it persists): rate patterns without a free marker.
+# "limit" is kept as the quota class name for compatibility with older
+# verdicts; "quota" is accepted as an alias.
 QUOTA_PATTERNS = (
     "freeusagelimiterror",
     "free usage limit",
@@ -205,14 +191,14 @@ RATE_PATTERNS = (
 
 LIMIT_PATTERNS = QUOTA_PATTERNS + RATE_PATTERNS + ("usage limit",)
 
-# Gate bentuk-request OpenCode: rotasi IP tidak akan memperbaiki ini.
+# OpenCode request-shape gate: IP rotation cannot fix this.
 GATE_PATTERNS = (
     "freetiererror",
     "can only be used from within opencode",
 )
 
-# Model tidak tersedia / tidak mendukung protokol chat: ganti model
-# probe, JANGAN hop (rotasi IP tidak memperbaiki model).
+# Model unavailable / does not support the chat protocol: switch probe
+# model, do not hop (IP rotation cannot fix a model).
 MODEL_PATTERNS = (
     "modelprotocolunsupported",
     "model does not support",
@@ -221,16 +207,16 @@ MODEL_PATTERNS = (
     "no such model",
 )
 
-# Proxy WARP gagal di sisi 9Router (strictProxy): periksa container /
-# pool, hop boleh dicoba (bisa memulihkan tunnel yang mati).
+# WARP proxy failed on the 9Router side (strictProxy): inspect the
+# container/pool; a hop may recover a dead tunnel.
 PROXY_PATTERNS = (
     "proxy required but failed",
     "proxy required but none resolved",
 )
 
-# Model free sedang tidak bisa dipakai (lineup berputar / protokol
-# beda per model): bukan sinyal limit, bukan alasan hop. Guard mencoba
-# model berikutnya; hop tidak akan menghidupkan model yang mati.
+# The free model is unusable right now (rotating lineup / protocol
+# differences): not a limit signal, not a reason to hop. Try the next
+# model; a hop will not revive a dead model.
 UNAVAILABLE_PATTERNS = (
     "model is unavailable",
     "model is not available",
@@ -243,8 +229,8 @@ UNAVAILABLE_PATTERNS = (
 )
 
 
-# Pola limit KUAT: cukup spesifik untuk dipercaya bahkan di body 200
-# (respon streaming SSE bisa berstatus 200 tapi memuat event error limit).
+# STRONG limit patterns: specific enough to trust even in a 200 body
+# (a streaming SSE response can be 200 while containing a limit event).
 STRONG_LIMIT_PATTERNS = (
     "freeusagelimiterror",
     "free usage limit",
@@ -262,23 +248,21 @@ STRONG_LIMIT_PATTERNS = (
 
 
 def classify_response(status: int, body: str) -> str:
-    """Klasifikasikan respon probe 9Router.
+    """Classify a 9Router probe response.
 
-    Return salah satu: "ok", "limit" (kelas quota: kuota free
-    habis -> hop), "rate" (pembatas per-menit generik -> tunggu +
-    probe ulang dulu), "proxy", "gate", "unavailable", "auth",
-    "upstream", "unknown". Deteksi dari status HTTP + substring body
-    (envelope error persis ke client tidak diasumsikan — lihat riset
-    API 9Router 2026-12-01: upstream memakai FreeUsageLimitError/429,
-    9Router memetakan ke rate_limit_error/rate_limit_exceeded).
+    Returns one of: "ok", "limit" (quota class: daily free quota
+    exhausted -> hop), "rate" (generic per-minute limiter -> wait and
+    probe again first), "proxy", "gate", "unavailable", "auth",
+    "upstream", "unknown". Detection uses the HTTP status plus body
+    substrings; the exact client-facing error envelope is not assumed.
 
-    HTTP 200 tidak otomatis "ok": varian stream:true membalas 200
-    dengan event error di body SSE. Pola limit kuat di body 200 yang
-    juga memuat penanda error tetap diklasifikasikan limit.
+    HTTP 200 is not automatically "ok": the stream:true variant returns
+    200 with an error event in the SSE body. A strong limit pattern in a
+    200 body that also contains an error marker is still a limit.
     """
     text = (body or "").lower()
-    # Gate/proxy SEBELUM 401: 401 ber-body gate/proxy bukan auth murni
-    # (urutan lama salah kelas untuk kasus itu).
+    # Gate/proxy BEFORE 401: a 401 whose body is a gate/proxy error is
+    # not pure auth.
     if any(p in text for p in GATE_PATTERNS):
         return "gate"
     if any(p in text for p in PROXY_PATTERNS):
@@ -289,14 +273,14 @@ def classify_response(status: int, body: str) -> str:
         if "error" in text and any(p in text for p in STRONG_LIMIT_PATTERNS):
             return "limit"
         return "ok"
-    # Quota (penanda kuat) menang atas rate: "FreeUsageLimitError:
-    # Rate limit exceeded" adalah kuota harian, bukan RPM.
+    # Quota (strong marker) wins over rate: "FreeUsageLimitError:
+    # Rate limit exceeded" is daily quota, not RPM.
     if any(p in text for p in QUOTA_PATTERNS):
         return "limit"
     if status == 429 or "status=429" in text:
-        # 429 berteks rate generik = pembatas per-menit; 429 tanpa
-        # teks rate di jalur free diperlakukan quota (envelope
-        # 9Router untuk FreeUsageLimitError bisa kosong).
+        # A 429 with a generic rate message is a per-minute limiter; a
+        # 429 without rate text on the free path is treated as quota
+        # (9Router's FreeUsageLimitError envelope can be empty).
         return "rate" if any(p in text for p in RATE_PATTERNS) else "limit"
     if any(p in text for p in RATE_PATTERNS):
         return "rate"
@@ -314,16 +298,16 @@ def classify_response(status: int, body: str) -> str:
 
 
 # --------------------------------------------------------------------------
-# Keputusan hop (murni, mudah diuji dengan clock palsu)
+# Hop decisions (pure, easy to test with a fake clock)
 # --------------------------------------------------------------------------
 
 
 def next_free_reset(now: float | None = None) -> float:
-    """Reset harian kuota free: 01:05 UTC hari ini, atau besok bila sudah lewat.
+    """Daily free quota reset: 01:05 UTC today, or tomorrow if already past.
 
-    Counter OpenCode reset antara 00:00 dan 01:00 UTC. Memakai hari yang sama
-    (bukan selalu besok) penting: registry burnt tidak boleh hidup 24 jam lebih
-    lama hanya karena hop terjadi sesudah tengah malam UTC.
+    OpenCode counters reset between 00:00 and 01:00 UTC. Using the same day
+    (not always tomorrow) matters: the burnt registry must not live 24 hours
+    longer just because a hop happened after UTC midnight.
     """
     import calendar
     now = time.time() if now is None else now
@@ -338,27 +322,27 @@ class HopState:
     last_failure_at: float = 0.0
     failed_hops: int = 0
     total_hops: int = 0
-    # v3: burnt {prefix: until_epoch} — kedaluwarsa di reset harian.
-    # burnt_prefixes (list v2) dipertahankan sebagai cermin untuk
-    # kompatibilitas baca, dimigrasi ke burnt_until saat load.
+    # burnt {prefix: until_epoch}; expires at the daily reset.
+    # burnt_prefixes (old list format) is kept as a mirror for read
+    # compatibility and migrated to burnt_until on load.
     burnt_until: dict = field(default_factory=dict)
     burnt_prefixes: list = field(default_factory=list)
     last_ok_hop_at: float = 0.0
     spent_streak: int = 0
     pause_until: float = 0.0
     current_canon: str = ""
-    # v4: probe adaptif + anggaran + watchdog.
+    # Adaptive probing, daily budget, and watchdog state.
     ok_streak: int = 0
     probes_today: int = 0
-    probe_day: str = ""            # tanggal UTC "YYYY-MM-DD" anggaran probe
+    probe_day: str = ""            # UTC date "YYYY-MM-DD" for the probe budget
     watchdog_degraded: bool = False
     last_watchdog_at: float = 0.0
     seen_error_ids: list = field(default_factory=list)
     last_probe_end_at: float = 0.0
-    # Dedup streak per egress (hop_since_limit: hop sukses sejak verdict
-    # limit terakhir) dan model error user terakhir dari logs. equal back_at
-    # across egresses is the normal daily reset, never evidence of session
-    # binding, so it does not stop the hunt.
+    # Streak dedup per egress (hop_since_limit: a successful hop since the
+    # last limit verdict) and the last user error model from logs. Equal
+    # back_at across egresses is the normal daily reset, never evidence of
+    # session binding, so it does not stop the hunt.
     hop_since_limit: bool = False
     last_limit_at: float = 0.0
     streak_canon: str = ""
@@ -420,7 +404,7 @@ class HopState:
         if isinstance(raw, dict) and raw:
             burnt_until = {str(k): float(v or 0) for k, v in raw.items()}
         else:
-            # Migrasi v2: list prefix tanpa kedaluwarsa -> reset berikutnya.
+            # Migrate the old list format: prefixes without expiry -> next reset.
             reset = next_free_reset()
             burnt_until = {str(p): reset for p in (d.get("burnt_prefixes") or []) if p}
         st = cls(
@@ -450,39 +434,37 @@ class HopState:
 
 
 def decide_hop(classification: str, state: HopState, cfg: Config, now: float) -> tuple[bool, str]:
-    """Putuskan apakah hop boleh jalan sekarang. Return (boleh, alasan).
+    """Decide whether a hop may run now. Returns (allowed, reason).
 
-    v3 meniru ritme zen_guard openhop: limit yang muncul lagi dalam
-    REWALL sesudah hop sukses berarti egress baru spent ("hunting"),
-    cooldown dipersingkat ke HUNT_GAP; streak spent mencapai batas
-    memicu pause (backoff), bukan hop tanpa henti.
+    A limit that returns within REWALL after a successful hop means the
+    new egress is spent ("hunting"); the cooldown shortens to HUNT_GAP.
+    When the spent streak reaches the cap, pause instead of hopping
+    forever.
     """
     if classification == "quota":
         classification = "limit"
     if classification not in ("limit", "proxy", "blocked"):
-        return False, f"klasifikasi={classification}, bukan limit/proxy/blocked"
-    # Latch reset (padanan _note_wall/_end_pause openhop): pause yang
-    # kedaluwarsa me-reset counter mekanisme + streak, lalu satu hop
-    # percobaan diizinkan. Tanpa ini failed_hops>=15 mengunci hop
-    # selamanya selama egress spent (probe tidak pernah ok untuk
-    # me-reset latch) — terbukti simulasi RE-audit 2026-12-01.
+        return False, f"classification={classification}, not limit/proxy/blocked"
+    # Reset latch: an expired pause clears the counters and allows one
+    # trial hop. Without this, failed_hops>=15 would lock hopping forever
+    # while egress is spent (a probe never returns ok to reset the latch).
     if state.pause_until and now >= state.pause_until:
         state.failed_hops = 0
         state.spent_streak = 0
         state.pause_until = 0.0
     if state.pause_until and now < state.pause_until:
-        return False, f"pause sesudah streak spent ({int(state.pause_until - now)} dtk lagi)"
+        return False, f"paused after spent streak ({int(state.pause_until - now)}s left)"
     if state.failed_hops >= cfg.max_failed_hops:
-        return False, f"hop gagal beruntun sudah {state.failed_hops} (batas {cfg.max_failed_hops})"
+        return False, f"{state.failed_hops} consecutive failed hops (cap {cfg.max_failed_hops})"
     hunting = bool(state.last_ok_hop_at) and (now - state.last_ok_hop_at) <= cfg.rewall_s
     cooldown = cfg.hunt_gap_s if hunting else cfg.cooldown_s
     since_hop = now - state.last_hop_at
     if state.last_hop_at and since_hop < cooldown:
-        return False, f"masih cooldown ({int(cooldown - since_hop)} dtk lagi)"
+        return False, f"cooldown ({int(cooldown - since_hop)}s left)"
     since_fail = now - state.last_failure_at
     if state.last_failure_at and since_fail < cfg.backoff_s and not hunting:
-        return False, f"masih backoff setelah gagal ({int(cfg.backoff_s - since_fail)} dtk lagi)"
-    return True, "limit terdeteksi, cooldown/backoff lewat"
+        return False, f"backoff after failure ({int(cfg.backoff_s - since_fail)}s left)"
+    return True, "limit detected, cooldown/backoff passed"
 
 
 def record_hop_result(state: HopState, ok: bool, now: float, old_prefix: str = "",
@@ -502,16 +484,15 @@ def record_hop_result(state: HopState, ok: bool, now: float, old_prefix: str = "
 
 
 def adaptive_probe_interval(cfg: Config, ok_streak: int) -> int:
-    """Interval probe berikutnya: memanjang saat sehat, hemat kuota.
+    """Next probe interval: grow while healthy, save quota.
 
-    Probe adalah request chat asli yang ikut mengonsumsi kuota
-    bucket egress — probe terlalu rapat bisa menghabiskan bucket
-    yang sedang dijaga. Saat ok beruntun, interval naik bertahap
-    (600 -> 900 -> 1200 -> ... maks probe_interval_max_s); streak
-    reset begitu ada vonis non-ok, jadi deteksi wall kembali rapat
-    sesudah masalah. Trade-off dinyatakan: deteksi wall user bisa
-    terlambat sampai interval ini — watchdog pool + reprobe sesudah
-    hop menutup sebagian celah itu.
+    A probe is a real chat request that consumes egress bucket quota;
+    probing too often can drain the bucket it is protecting. While the
+    streak is ok, the interval grows (600 -> 900 -> 1200 -> ... up to
+    probe_interval_max_s); the streak resets on any non-ok verdict, so
+    wall detection tightens again after a problem. The trade-off is
+    explicit: user wall detection can lag by up to this interval; the
+    pool watchdog and post-hop re-probe cover part of that gap.
     """
     base = cfg.probe_interval_s
     cap = max(base, cfg.probe_interval_max_s)
@@ -521,14 +502,12 @@ def adaptive_probe_interval(cfg: Config, ok_streak: int) -> int:
 def probe_budget_ok(cfg: Config, state: HopState,
                     now: float | None = None,
                     kind: str = "periodic") -> tuple[bool, str]:
-    """Anggaran probe periodik harian (PROBE_DAILY_BUDGET).
+    """Daily budget for periodic probes (PROBE_DAILY_BUDGET).
 
-    Hanya probe periodik idle yang dihitung anggaran. Probe pemicu
-    logs_poll (wall user nyata) dan reprobe hunt bebas anggaran —
-    anggaran tidak boleh memblokir pemulihan (RE-audit P0: interval
-    cap 1800 dtk = 48 siklus/hari > anggaran 40 membuat guard buta
-    di sisa hari). Return (boleh, alasan). Menghitung per tanggal
-    UTC; hari baru me-reset hitungan. Budget 0 = tanpa batas.
+    Only idle periodic probes count against the budget. Log-triggered
+    probes (a real user wall) and hunt re-probes are exempt: the budget
+    must not block recovery. Counts per UTC date; a new day resets the
+    count. Budget 0 = unlimited.
     """
     now = time.time() if now is None else now
     today = time.strftime("%Y-%m-%d", time.gmtime(now))
@@ -538,18 +517,18 @@ def probe_budget_ok(cfg: Config, state: HopState,
     if kind != "periodic":
         return True, ""
     if cfg.probe_daily_budget > 0 and state.probes_today >= cfg.probe_daily_budget:
-        return False, (f"anggaran probe hari ini habis "
+        return False, (f"daily probe budget exhausted "
                        f"({state.probes_today}/{cfg.probe_daily_budget}); "
-                       "probe lanjut sesudah reset harian 00:00 UTC")
+                       "probing resumes after the 00:00 UTC reset")
     return True, ""
 
 
 def _sane_back_at(value: float, now: float) -> float:
-    """Jendela kewajaran back_at: tolak <= now-3600 atau > now+26 jam.
+    """Sane window for back_at: reject <= now-3600 or > now+26 hours.
 
-    Nilai di luar jendela (mis. tahun "2026.0" dari regex lama, atau
-    epoch rusak) dikembalikan 0 = tidak tahu, supaya wait-for-back
-    dan perbandingan SAME_BACK tidak bekerja di atas sampah.
+    Values outside the window (for example a year parsed from an ISO
+    string, or a corrupt epoch) return 0 = unknown, so wait-for-back and
+    SAME_BACK comparisons never operate on garbage.
     """
     try:
         v = float(value)
@@ -561,7 +540,7 @@ def _sane_back_at(value: float, now: float) -> float:
 
 
 def _parse_iso_epoch(text: str) -> float:
-    """ISO-8601 -> epoch detik. 0 bila gagal."""
+    """ISO-8601 -> epoch seconds. 0 on failure."""
     try:
         from datetime import datetime, timezone
         dt = datetime.fromisoformat(str(text).strip().replace("Z", "+00:00"))
@@ -574,14 +553,13 @@ def _parse_iso_epoch(text: str) -> float:
 
 def parse_back_at(body: str, headers: dict | None = None,
                   now: float | None = None) -> float:
-    """Epoch kapan kuota egress kembali, dari respon limit. 0 = tidak tahu.
+    """Epoch when the egress quota returns, from a limit response. 0 = unknown.
 
-    OpenCode menaruh retryAfterMs di error provider.free-limit
-    (back_at = waktu error + retryAfterMs, di jendela 00:00-01:00 UTC
-    per alamat). 9Router bisa meneruskan bentuk itu, epoch/ISO di
-    back_at, atau header Retry-After (detik maupun HTTP-date);
-    semuanya dibaca defensif dan disaring jendela kewajaran
-    (_sane_back_at).
+    OpenCode puts retryAfterMs in the provider.free-limit error
+    (back_at = error time + retryAfterMs, in the 00:00-01:00 UTC window
+    per address). 9Router may forward that shape, an epoch/ISO value in
+    back_at, or a Retry-After header (seconds or HTTP-date); all are read
+    defensively and filtered through the sane window (_sane_back_at).
     """
     now = time.time() if now is None else now
     text = body or ""
@@ -592,8 +570,8 @@ def parse_back_at(body: str, headers: dict | None = None,
     m = _re.search(r'"retry_after_ms"\s*:\s*(\d+)', text)
     if m:
         return _sane_back_at(now + int(m.group(1)) / 1000.0, now)
-    # back_at bentuk string ISO dulu (regex numerik lama menangkap
-    # tahun "2026" dari ISO — bug terbukti RE-audit).
+    # Parse the ISO string form of back_at first (an older numeric regex
+    # captured the year from an ISO timestamp).
     m = _re.search(r'"(?:back_at|backAt|retry_at|reset_at)"\s*:\s*"([^"]+)"', text)
     if m:
         raw = m.group(1).strip()
@@ -620,7 +598,7 @@ def parse_back_at(body: str, headers: dict | None = None,
             return _sane_back_at(now + int(raw_retry), now)
         except ValueError:
             pass
-        # Bentuk HTTP-date (RFC 9110): "Wed, 21 Oct 2015 07:28:00 GMT".
+        # HTTP-date form (RFC 9110): "Wed, 21 Oct 2015 07:28:00 GMT".
         try:
             from email.utils import parsedate_to_datetime
             dt = parsedate_to_datetime(raw_retry)
@@ -638,10 +616,10 @@ def parse_back_at(body: str, headers: dict | None = None,
 
 
 def prefix64(ip: str) -> str:
-    """Canon blok limit: IPv4 apa adanya, IPv6 /64, IPv4-mapped di-unmap.
+    """Canonical limit block: IPv4 as-is, IPv6 /64, IPv4-mapped unmapped.
 
-    Identik dengan egress.canon_egress supaya kunci registri burnt
-    guard dan egress sama persis (RE-audit P2).
+    Identical to egress.canon_egress so the guard and egress use exactly
+    the same key in the burnt registry.
     """
     clean = (ip or "").strip().strip("[]").split("%", 1)[0]
     if not clean:
@@ -666,7 +644,7 @@ def prefix64(ip: str) -> str:
 
 def http_request(method: str, url: str, *, headers: dict | None = None,
                  body: bytes | None = None, timeout: int = 30) -> tuple[int, str, dict]:
-    """Return (status, body_text, headers_lowercase). Status 0 = error jaringan."""
+    """Return (status, body_text, headers_lowercase). Status 0 = network error."""
     req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
     try:
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as resp:
@@ -683,7 +661,7 @@ def http_request(method: str, url: str, *, headers: dict | None = None,
 
 
 def parse_retry_after(headers: dict, cap_s: int = 1800) -> int:
-    """Detik dari header Retry-After (bentuk detik saja; tanggal HTTP diabaikan)."""
+    """Seconds from a Retry-After header (seconds form only; HTTP dates ignored)."""
     raw = (headers or {}).get("retry-after", "")
     try:
         return max(0, min(int(raw), cap_s))
@@ -695,13 +673,13 @@ DEAD_FREE_MODELS = {"deepseek-v4-flash-free"}
 
 
 def choose_free_models(model_ids: list[str]) -> list[str]:
-    """Urutan kandidat model OpenCode Free dari daftar id /v1/models.
+    """Candidate order for OpenCode Free models from the /v1/models ids.
 
-    Prioritas: prefix oc/ dan akhiran -free (urutan upstream dipertahankan),
-    lalu oc/ apa pun. Daftar model free berubah mengikuti upstream, jadi
-    jangan hardcode daftar — ambil dari /v1/models saat runtime. Model yang
-    sudah dinyatakan mati oleh upstream (deepseek-v4-flash-free) dibuang,
-    sama seperti filter 9Router.
+    Priority: oc/ prefix with a -free suffix (upstream order preserved),
+    then any oc/ model. The free lineup changes with upstream, so never
+    hardcode the list; read it from /v1/models at runtime. Models that
+    upstream has declared dead (deepseek-v4-flash-free) are dropped, just
+    like the 9Router filter.
     """
     oc = [m for m in model_ids if m.startswith("oc/")]
     free = [m for m in oc
@@ -712,7 +690,7 @@ def choose_free_models(model_ids: list[str]) -> list[str]:
 
 
 def choose_free_model(model_ids: list[str]) -> str:
-    """Kandidat pertama dari choose_free_models, atau "" bila tidak ada."""
+    """First candidate from choose_free_models, or "" when none exist."""
     models = choose_free_models(model_ids)
     return models[0] if models else ""
 
@@ -723,7 +701,7 @@ def check_health(cfg: Config) -> bool:
 
 
 def fetch_free_models(cfg: Config) -> list[str]:
-    """Ambil kandidat model OpenCode Free dari GET /v1/models."""
+    """Fetch OpenCode Free model candidates from GET /v1/models."""
     headers = {}
     if cfg.router_api_key:
         headers["Authorization"] = f"Bearer {cfg.router_api_key}"
@@ -740,20 +718,20 @@ def fetch_free_models(cfg: Config) -> list[str]:
 
 
 def fetch_free_model(cfg: Config) -> str:
-    """Kandidat pertama dari fetch_free_models, atau "" bila tidak ada."""
+    """First candidate from fetch_free_models, or "" when none exist."""
     models = fetch_free_models(cfg)
     return models[0] if models else ""
 
 
 def probe_opencode_free(cfg: Config, model: str = "",
                         stream: bool = False) -> tuple[str, int, str, int, float]:
-    """Satu probe kecil ke OpenCode Free lewat 9Router.
+    """One small probe to OpenCode Free through 9Router.
 
-    Return (klasifikasi, status_http, potongan_body, retry_after_detik,
+    Returns (classification, http_status, body_snippet, retry_after_s,
     back_at_epoch).
-    Model free punya protokol berbeda-beda (chat/responses/messages,
-    sebagian hanya menerima stream) — karena itu pemanggil mencoba
-    varian stream bila varian non-stream membalas "unavailable".
+    Free models use different protocols (chat/responses/messages, some
+    stream-only), so the caller retries the stream variant when the
+    non-stream variant returns "unavailable".
     """
     payload = json.dumps({
         "model": model or cfg.probe_model,
@@ -762,10 +740,10 @@ def probe_opencode_free(cfg: Config, model: str = "",
         "max_tokens": 8,
     }).encode()
     headers = {"Content-Type": "application/json",
-               # Hint sesi stabil: tanpa ini executor OpenCode 9Router
-               # meminting sesi ses_ baru per request. Kuota free yang
-               # relevan tetap per-/64, jadi satu nama sesi stabil
-               # membuat probe tidak menciptakan sesi baru terus-menerus.
+               # Stable session hint: without this the 9Router OpenCode
+               # executor mints a new ses_ session per request. Quota is
+               # per-/64, so one stable session name keeps probes from
+               # creating new sessions continuously.
                "x-session-id": "ocproxyhop-probe"}
     if cfg.router_api_key:
         headers["Authorization"] = f"Bearer {cfg.router_api_key}"
@@ -775,8 +753,8 @@ def probe_opencode_free(cfg: Config, model: str = "",
     )
     classification = classify_response(status, body)
     back_at = parse_back_at(body, hdrs)
-    # Rate generik dengan back_at jauh (>1 jam, menuju reset harian)
-    # adalah kuota, bukan RPM: naikkan ke kelas quota ("limit").
+    # A generic rate with a far back_at (>1 hour, toward the daily reset)
+    # is quota, not RPM: promote it to the quota class ("limit").
     if classification == "rate" and back_at and back_at - time.time() > 3600:
         classification = "limit"
     return (classification, status, body[:500],
@@ -785,20 +763,20 @@ def probe_opencode_free(cfg: Config, model: str = "",
 
 def probe_with_fallback(cfg: Config, candidates: list[str],
                         probe_fn=None) -> tuple[str, int, str, int, str, bool, float]:
-    """Probe kandidat model berurutan sampai ada vonis yang bisa dipakai.
+    """Probe candidate models until a usable verdict is found.
 
-    Vonis "unavailable" (model mati / protokol tidak cocok) bukan sinyal
-    limit: coba varian stream:true untuk model yang sama, lalu model
-    berikutnya. Vonis lain (ok/limit/proxy/gate/auth/upstream/unknown)
-    langsung dikembalikan — fallback tidak membakar kuota untuk vonis
-    yang sudah jelas. Return (klasifikasi, status, snippet, retry_after,
-    model_yang_memberi_vonis, pakai_stream, back_at). Bila semua kandidat
-    unavailable, klasifikasinya "unavailable" dan model "".
+    An "unavailable" verdict (dead model / wrong protocol) is not a limit
+    signal: try the stream:true variant of the same model, then the next
+    model. Any other verdict (ok/limit/proxy/gate/auth/upstream/unknown)
+    returns immediately; fallback does not burn quota for a clear verdict.
+    Returns (classification, status, snippet, retry_after, verdict_model,
+    used_stream, back_at). If every candidate is unavailable, the
+    classification is "unavailable" and the model is "".
     """
     if probe_fn is None:
         def probe_fn(model: str, stream: bool):  # noqa: F811
             return probe_opencode_free(cfg, model=model, stream=stream)
-    last: tuple[str, int, str, int, float] = ("unknown", 0, "tidak ada kandidat model", 0, 0.0)
+    last: tuple[str, int, str, int, float] = ("unknown", 0, "no model candidates", 0, 0.0)
     saw_unavailable = False
     for model in candidates:
         for stream in (False, True):
@@ -809,9 +787,9 @@ def probe_with_fallback(cfg: Config, candidates: list[str],
             if classification == "unavailable":
                 saw_unavailable = True
                 continue
-            # 400/404 tanpa pola yang dikenal juga bukan vonis akhir:
-            # upstream kadang membalas bad_request generik untuk model
-            # yang sedang tidak bisa dipakai. Coba kandidat berikutnya.
+            # A 400/404 without a known pattern is not final either:
+            # upstream sometimes returns a generic bad_request for a model
+            # that is currently unusable. Try the next candidate.
             if classification == "unknown" and status in (400, 404):
                 continue
             return classification, status, snippet, retry_after, model, stream, back_at
@@ -822,11 +800,11 @@ def probe_with_fallback(cfg: Config, candidates: list[str],
 
 
 def request_hop(cfg: Config, payload: dict | None = None) -> tuple[bool, dict]:
-    """Minta control endpoint melakukan hop WARP. Return (ok, hasil_json).
+    """Ask the control endpoint for a WARP hop. Returns (ok, result_json).
 
     Payload: {"reason": "limit", "back_at": epoch, "spent_streak": n}.
-    Control menandai egress lama burnt, mendaftar identitas MASQUE baru,
-    dan menolak kandidat yang masih burnt.
+    Control marks the old egress burnt, registers a new MASQUE identity,
+    and rejects candidates that are still burnt.
     """
     headers = {"Content-Type": "application/json"}
     if cfg.hop_token:
@@ -843,32 +821,30 @@ def request_hop(cfg: Config, payload: dict | None = None) -> tuple[bool, dict]:
 
 
 # --------------------------------------------------------------------------
-# Watchdog Proxy Pool 9Router (v4)
+# 9Router Proxy Pool watchdog
 #
-# Bug nyata yang ditutup: test pool yang gagal menonaktifkan pool
-# (isActive:false), dan binding provider yang menunjuk pool non-aktif
-# bocor DIRECT diam-diam — strictProxy hanya fail-closed saat pool
-# aktif (terverifikasi live 2026-12-01, v2). Setup hanya memverifikasi
-# sekali; watchdog ini memverifikasi berkala dan memperbaiki lewat
-# API dashboard 9Router yang sama dengan autosetup Go:
+# A failed pool test deactivates the pool (isActive:false), and a provider
+# binding that points at an inactive pool leaks DIRECT silently:
+# strictProxy is only fail-closed while the pool is active. Setup verifies
+# once; this watchdog verifies periodically and repairs through the same
+# 9Router dashboard API used by the Go autosetup:
 #   POST /api/auth/login {password} -> cookie auth_token
 #   GET  /api/proxy-pools           -> {proxyPools: [...]}
 #   POST /api/proxy-pools           -> 201 {proxyPool: {id}}
 #   PUT  /api/proxy-pools/{id}      -> {name,type,proxyUrl,isActive,strictProxy}
 #   POST /api/proxy-pools/{id}/test -> {ok,status,error,...}
 #   GET/PATCH /api/settings         -> providerStrategies.opencode.proxyPoolId
-# Urutan perbaikan yang aman: pool hilang -> buat; konfigurasi salah
-# (inactive/strictProxy mati/URL beda) -> PUT perbaiki DULU (menutup
-# jendela bocor direct), lalu test; binding salah -> PATCH; test
-# gagal -> pool bisa ter-deactivate oleh 9Router, jadi PUT aktifkan
-# lagi segera (aktif+strict = fail-closed 502, bukan bocor), picu
-# hop, test ulang sekali. Bila tetap gagal: status degraded + log
-# keras — tidak pernah diam.
+# Safe repair order: missing pool -> create; bad config (inactive,
+# strictProxy off, wrong URL) -> PUT the fix FIRST (closes the direct-leak
+# window), then test; bad binding -> PATCH; test failure -> 9Router may
+# deactivate the pool, so PUT it back to active immediately (active+strict
+# = fail-closed 502, not a leak), trigger a hop, test once more. If it
+# still fails: degraded status and a loud log, never silent.
 # --------------------------------------------------------------------------
 
 
 def _proxy_url_key(url: str) -> tuple[str, str, str, str]:
-    """(scheme, user, host, port) untuk membandingkan proxyUrl pool."""
+    """(scheme, user, host, port) for comparing a pool proxyUrl."""
     import urllib.parse as _up
     try:
         p = _up.urlsplit(url or "")
@@ -879,9 +855,9 @@ def _proxy_url_key(url: str) -> tuple[str, str, str, str]:
 
 
 def proxy_url_matches(actual: str, expected: str) -> bool:
-    """URL pool cocok dengan harapan? Skema http/socks5 di host:port+
-    kredensial yang sama diterima keduanya (setup memakai http
-    sebagai utama, socks5 fallback sah)."""
+    """Does the pool URL match the expected URL? http/socks5 on the same
+    host:port and credentials are both accepted (setup uses http as the
+    primary scheme; socks5 is a valid fallback)."""
     if not expected:
         return True
     a, e = _proxy_url_key(actual), _proxy_url_key(expected)
@@ -891,7 +867,7 @@ def proxy_url_matches(actual: str, expected: str) -> bool:
 
 
 def evaluate_pool(pool: dict | None, settings: dict, cfg: Config) -> list[str]:
-    """Daftar masalah pool/binding (murni). Kosong = sehat."""
+    """List of pool/binding problems (pure). Empty = healthy."""
     problems: list[str] = []
     if not pool:
         return ["pool_missing"]
@@ -902,9 +878,8 @@ def evaluate_pool(pool: dict | None, settings: dict, cfg: Config) -> list[str]:
     if cfg.expected_proxy_url and not proxy_url_matches(
             str(pool.get("proxyUrl", "")), cfg.expected_proxy_url):
         problems.append("proxy_url_mismatch")
-    # noProxy yang memuat opencode.ai membuat trafik OpenCode
-    # melewati pool (direct) tanpa terdeteksi — pool manual user
-    # bisa salah isi di sini.
+    # A noProxy entry containing opencode.ai makes OpenCode traffic skip
+    # the pool (direct) undetected; a manual pool can be misconfigured.
     raw_noproxy = pool.get("noProxy") or ""
     entries = (raw_noproxy if isinstance(raw_noproxy, list)
                else str(raw_noproxy).split(","))
@@ -919,8 +894,8 @@ def evaluate_pool(pool: dict | None, settings: dict, cfg: Config) -> list[str]:
     bound = opencode_strat.get("proxyPoolId")
     if str(bound or "") != str(pool.get("id", "")):
         problems.append("binding_wrong")
-    # rotateStrategy != "none" membuat 9Router MENGABAIKAN binding
-    # proxyPoolId dan memilih pool aktif acak (auth.js 0.5.123).
+    # rotateStrategy != "none" makes 9Router IGNORE the proxyPoolId
+    # binding and pick a random active pool (auth.js 0.5.123).
     rotate = opencode_strat.get("rotateStrategy")
     if rotate not in (None, "", "none"):
         problems.append("rotate_strategy_set")
@@ -928,7 +903,7 @@ def evaluate_pool(pool: dict | None, settings: dict, cfg: Config) -> list[str]:
 
 
 class RouterAdmin:
-    """Klien API dashboard 9Router (login cookie). Bisa diganti mock di tes."""
+    """9Router dashboard API client (login cookie). Can be mocked in tests."""
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -980,10 +955,10 @@ def _pool_body(cfg: Config, proxy_url: str) -> dict:
 
 def watchdog_cycle(cfg: Config, state: HopState, admin=None,
                    hop_fn=None, now: float | None = None) -> dict:
-    """Satu siklus watchdog pool. Return {ok, problems, repaired, degraded}.
+    """One pool watchdog cycle. Returns {ok, problems, repaired, degraded}.
 
-    admin/hop_fn bisa diinjeksikan untuk tes. Tidak pernah melempar
-    exception ke pemanggil: kegagalan API = degraded + log.
+    admin/hop_fn can be injected for tests. Never raises to the caller:
+    an API failure becomes degraded + a log entry.
     """
     now = time.time() if now is None else now
     state.last_watchdog_at = now
@@ -992,17 +967,17 @@ def watchdog_cycle(cfg: Config, state: HopState, admin=None,
         result["degraded"] = True
         state.watchdog_degraded = True
         log("error", "watchdog_no_password",
-            note="ROUTER_PASSWORD kosong — watchdog pool tidak bisa login "
-                 "dashboard. Pool yang ter-deactivate akan bocor direct "
-                 "tanpa terdeteksi. Set ROUTER_PASSWORD (= INITIAL_PASSWORD) "
-                 "di env guard.")
+            note="ROUTER_PASSWORD is empty; the pool watchdog cannot log in "
+                 "to the dashboard. A deactivated pool will leak directly "
+                 "undetected. Set ROUTER_PASSWORD (= INITIAL_PASSWORD) in "
+                 "the guard environment.")
         save_state(cfg.state_file, state)
         return result
     admin = admin or RouterAdmin(cfg)
     hop_fn = hop_fn or (lambda: request_hop(cfg, {"reason": "proxy"}))
     try:
         if not admin.cookie and not admin.login():
-            raise RuntimeError("login dashboard 9Router gagal")
+            raise RuntimeError("9Router dashboard login failed")
         _s, pools_doc = admin.call("GET", "/api/proxy-pools")
         pool = None
         for p in pools_doc.get("proxyPools", []):
@@ -1015,13 +990,13 @@ def watchdog_cycle(cfg: Config, state: HopState, admin=None,
         expected_url = cfg.expected_proxy_url or str((pool or {}).get("proxyUrl", ""))
         if "pool_missing" in problems:
             log("error", "watchdog_pool_missing",
-                note=f"pool {cfg.pool_name} tidak ada — binding OpenCode "
-                     "Free tanpa pool berarti direct. Membuat ulang pool.")
+                note=f"pool {cfg.pool_name} is missing; the OpenCode Free "
+                     "binding without a pool means direct. Recreating the pool.")
             s, created = admin.call("POST", "/api/proxy-pools",
                                     _pool_body(cfg, expected_url))
             pool = created.get("proxyPool") or {}
             if s not in (200, 201) or not pool.get("id"):
-                raise RuntimeError(f"buat pool gagal http={s}")
+                raise RuntimeError(f"create pool failed http={s}")
             result["repaired"].append("pool_created")
             problems = evaluate_pool(pool, settings, cfg)
         pool_id = str(pool.get("id", ""))
@@ -1030,20 +1005,19 @@ def watchdog_cycle(cfg: Config, state: HopState, admin=None,
         if config_problems:
             if "pool_inactive" in config_problems:
                 log("error", "watchdog_pool_inactive_leak",
-                    note="pool non-aktif terdeteksi — selama non-aktif, "
-                         "binding OpenCode Free bisa bocor direct. "
-                         "Mengaktifkan ulang sekarang (aktif+strictProxy "
-                         "= fail-closed).")
+                    note="inactive pool detected; while inactive, the "
+                         "OpenCode Free binding can leak directly. "
+                         "Reactivating now (active+strictProxy = fail-closed).")
             s, _d = admin.call("PUT", f"/api/proxy-pools/{pool_id}",
                                _pool_body(cfg, expected_url))
             if s not in (200, 201):
-                raise RuntimeError(f"PUT pool gagal http={s}")
+                raise RuntimeError(f"PUT pool failed http={s}")
             result["repaired"].append("pool_config_fixed")
             if "proxy_url_mismatch" in config_problems:
                 log("warn", "watchdog_pool_url_changed",
-                    note="proxyUrl pool diperbaiki. Klien proxy wreq "
-                         "9Router meng-cache kredensial per host:port — "
-                         "bila chat 502 'proxy authorization required', "
+                    note="pool proxyUrl repaired. The 9Router wreq proxy "
+                         "client caches credentials per host:port; if chat "
+                         "returns 502 'proxy authorization required', "
                          "restart 9Router (docker compose restart 9router).")
         if "binding_wrong" in problems or "rotate_strategy_set" in problems:
             strategies = dict(settings.get("providerStrategies") or {})
@@ -1054,19 +1028,19 @@ def watchdog_cycle(cfg: Config, state: HopState, admin=None,
             s, _d = admin.call("PATCH", "/api/settings",
                                {"providerStrategies": strategies})
             if s != 200:
-                raise RuntimeError(f"PATCH settings gagal http={s}")
+                raise RuntimeError(f"PATCH settings failed http={s}")
             result["repaired"].append("binding_fixed")
             log("error", "watchdog_binding_fixed",
-                note="binding providerStrategies.opencode.proxyPoolId "
-                     "diperbaiki ke pool ocproxyhop (rotateStrategy "
-                     "dihapus: nilai selain 'none' membuat 9Router "
-                     "mengabaikan binding).")
-        # Test pool HANYA sebagai langkah perbaikan (pool baru/
-        # non-aktif/konfigurasi diperbaiki): test yang gagal sesaat
-        # menonaktifkan pool sehat di sisi 9Router
-        # (test route: isActive=result.ok), jadi test rutin tiap
-        # siklus justru menciptakan jendela bocor yang mau ditutup.
-        # Egress mati pada pool sehat terdeteksi probe chat (502).
+                note="providerStrategies.opencode.proxyPoolId repaired to "
+                     f"pool {cfg.pool_name} (rotateStrategy removed: any "
+                     "value other than 'none' makes 9Router ignore the "
+                     "binding).")
+        # Test the pool ONLY as a repair step (new/deactivated/config
+        # fixed): a transient test failure deactivates a healthy pool on
+        # the 9Router side (test route: isActive=result.ok), so a routine
+        # test every cycle would create the leak window this watchdog is
+        # meant to close. A dead egress on a healthy pool is caught by the
+        # chat probe (502).
         needs_test = bool(result["repaired"])
         test = {"ok": True}
         if needs_test:
@@ -1076,8 +1050,8 @@ def watchdog_cycle(cfg: Config, state: HopState, admin=None,
             log("error", "watchdog_pool_test_failed",
                 error=str(test.get("error", ""))[:200],
                 status=test.get("status"),
-                note="test pool gagal; mengaktifkan ulang pool "
-                     "(fail-closed) lalu memicu hop.")
+                note="pool test failed; reactivating the pool "
+                     "(fail-closed) and triggering a hop.")
             admin.call("PUT", f"/api/proxy-pools/{pool_id}",
                        _pool_body(cfg, expected_url))
             result["repaired"].append("pool_reactivated_after_test")
@@ -1088,9 +1062,9 @@ def watchdog_cycle(cfg: Config, state: HopState, admin=None,
             if test2.get("ok") is not True:
                 admin.call("PUT", f"/api/proxy-pools/{pool_id}",
                            _pool_body(cfg, expected_url))
-                raise RuntimeError("test pool tetap gagal sesudah hop; "
-                                   "pool dipertahankan aktif+strict "
-                                   "(fail-closed 502, bukan bocor direct)")
+                raise RuntimeError("pool test still failing after hop; "
+                                   "pool kept active+strict "
+                                   "(fail-closed 502, not a direct leak)")
             result["repaired"].append("pool_test_ok_after_hop")
         result["ok"] = True
         state.watchdog_degraded = False
@@ -1103,9 +1077,9 @@ def watchdog_cycle(cfg: Config, state: HopState, admin=None,
         result["degraded"] = True
         state.watchdog_degraded = True
         log("error", "watchdog_degraded", error=str(e)[:300],
-            note="watchdog tidak bisa memverifikasi/memulihkan pool. "
-                 "Periksa pool di dashboard 9Router — pool non-aktif "
-                 "berarti OpenCode Free bisa bocor direct.")
+            note="watchdog could not verify/repair the pool. Check the pool "
+                 "in the 9Router dashboard; an inactive pool means OpenCode "
+                 "Free can leak directly.")
     save_state(cfg.state_file, state)
     return result
 
@@ -1133,14 +1107,14 @@ def _parse_detail_ts(value) -> float:
 
 def logs_poll_cycle(cfg: Config, state: HopState, admin=None,
                     now: float | None = None) -> bool:
-    """Poll request-details: error user baru -> True (picu probe segera).
+    """Poll request-details: a new user error -> True (trigger a probe now).
 
-    Record error dibaca dari GET /api/usage/request-details
-    ?provider=opencode&status=error (cookie dashboard; body error
-    di-redact API, jadi ini hanya pemicu). Error milik probe guard
-    sendiri disaring: timestamp <= last_probe_end_at + 5 dtk grace
-    (flush batch 9Router ~5 dtk). Id yang sudah dilihat tidak
-    memicu lagi. Kegagalan poll = False + log warn, bukan crash.
+    Error records come from GET /api/usage/request-details
+    ?provider=opencode&status=error (dashboard cookie; the API redacts
+    error bodies, so this is only a trigger). Errors from the guard's own
+    probe are filtered out: timestamp <= last_probe_end_at + 5s grace
+    (9Router flushes in batches of ~5s). Ids already seen do not trigger
+    again. A poll failure returns False + a warn log, never a crash.
     """
     now = time.time() if now is None else now
     admin = admin or RouterAdmin(cfg)
@@ -1165,21 +1139,20 @@ def logs_poll_cycle(cfg: Config, state: HopState, admin=None,
                 continue
             seen.add(rid)
             ts = _parse_detail_ts(rec.get("timestamp"))
-            # Error selama jendela probe sendiri (atau flush-nya)
-            # bukan sinyal user baru — probe barusan yang bicara.
+            # Errors during the guard's own probe window (or its flush)
+            # are not new user signals.
             if ts and state.last_probe_end_at and ts <= state.last_probe_end_at + 5:
                 continue
             trigger = True
-            # Model user yang kena wall diteruskan ke probe (probe
-            # memakai model user yang menunggu, ala _probe_model
-            # openhop): verdict model lain bisa salah dua arah bila
-            # kuota terikat model.
+            # Pass the user's walled model to the probe (probe uses the
+            # model the user was waiting on): another model's verdict can
+            # be wrong in both directions when quota is model-bound.
             if str(rec.get("model", "")).strip():
                 state.last_user_error_model = str(rec.get("model", "")).strip()
             log("warn", "logs_user_error_detected", detail_id=rid,
                 model=str(rec.get("model", "")), ts=ts or None,
-                note="error OpenCode Free baru di request-details; "
-                     "probe klasifikasi segera")
+                note="new OpenCode Free error in request-details; "
+                     "classifying with an immediate probe")
         state.seen_error_ids = list(seen)[-50:]
         save_state(cfg.state_file, state)
         return trigger
@@ -1189,7 +1162,7 @@ def logs_poll_cycle(cfg: Config, state: HopState, admin=None,
 
 
 # --------------------------------------------------------------------------
-# State persisten + log terstruktur
+# Persistent state + structured logs
 # --------------------------------------------------------------------------
 
 
@@ -1202,10 +1175,10 @@ def load_state(path: str) -> HopState:
 
 
 def save_state(path: str, state: HopState) -> None:
-    # Atomik + fsync: registry burnt guard hidup di volume guard-state
-    # (/var/lib/ocproxyhop/guard/state.json) dan harus bertahan
-    # melewati restart guard/container dengan TTL reset 01:05 UTC-nya.
-    # tmp unik per proses supaya penulis lain tidak saling menimpa.
+    # Atomic + fsync: the guard burnt registry lives in the guard-state
+    # volume (/var/lib/ocproxyhop/guard/state.json) and must survive a
+    # guard/container restart with its 01:05 UTC reset TTL. The temp file
+    # is unique per process so writers cannot clobber each other.
     try:
         directory = os.path.dirname(path) or "."
         os.makedirs(directory, exist_ok=True)
@@ -1231,8 +1204,8 @@ def save_state(path: str, state: HopState) -> None:
             finally:
                 os.close(dir_fd)
         except OSError:
-            pass  # fsync direktori best-effort
-    except Exception as e:  # state gagal disimpan tidak boleh mematikan guard
+            pass  # best-effort directory fsync
+    except Exception as e:  # a failed state save must not kill the guard
         log("warn", "state_save_failed", error=str(e))
 
 
@@ -1245,15 +1218,15 @@ def log(level: str, event: str, **kw) -> None:
 def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
                 now: float | None = None, trigger: str = "periodic",
                 user_model: str = "") -> dict:
-    """Satu siklus probe (+ hop bila limit). Dipakai run() dan tes e2e mock.
+    """One probe cycle (+ hop on limit). Used by run() and mocked e2e tests.
 
-    Return dict: classification, http_status, model_used, used_stream,
+    Returns a dict: classification, http_status, model_used, used_stream,
     hopped (bool), hop_ok (bool|None), next_delay_s, last_working_model.
-    Setelah hop dicoba, next_delay = reprobe_after_hop_s (ip_probe:
-    verifikasi cepat egress baru tidak spent), bukan interval penuh.
-    trigger="logs" (pemicu wall user dari request-details) bebas
-    anggaran probe; trigger="periodic" dihitung anggaran. user_model
-    (model error user terakhir) ditaruh di depan kandidat.
+    After a hop, next_delay = reprobe_after_hop_s (verify the new egress
+    is not spent quickly) instead of the full interval.
+    trigger="logs" (a user wall from request-details) is exempt from the
+    probe budget; trigger="periodic" counts against it. user_model (the
+    last user error model) is placed at the front of the candidates.
     """
     candidates: list[str] = []
     for m in [user_model or state.last_user_error_model, cfg.probe_model,
@@ -1262,15 +1235,15 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
             candidates.append(m)
     if not candidates:
         log("warn", "probe_model_missing",
-            note="PROBE_MODEL kosong dan /v1/models tidak memberi model oc/*; probe dilewati")
+            note="PROBE_MODEL is empty and /v1/models returned no oc/* model; probe skipped")
         return {"classification": "unknown", "http_status": 0, "model_used": "",
                 "used_stream": False, "hopped": False, "hop_ok": None,
                 "next_delay_s": cfg.probe_interval_s,
                 "last_working_model": last_working_model}
     real_clock = now is None
     now = time.time() if now is None else now
-    # Anggaran probe: hanya siklus periodik idle yang dihitung;
-    # pemicu logs (wall user nyata) tidak pernah diblokir anggaran.
+    # Probe budget: only idle periodic cycles count; log-triggered cycles
+    # (a real user wall) are never blocked by the budget.
     budget_ok, budget_reason = probe_budget_ok(cfg, state, now, kind=trigger)
     if not budget_ok:
         log("warn", "probe_budget_exhausted", note=budget_reason,
@@ -1283,8 +1256,8 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
                 "budget_exhausted": True}
     if trigger == "periodic":
         state.probes_today += 1
-    # Latch reset di awal siklus juga (decide_hop mengulanginya):
-    # pause kedaluwarsa -> counter bersih, hop percobaan boleh.
+    # Reset the latch at cycle start too (decide_hop repeats it): an
+    # expired pause clears the counters and allows a trial hop.
     if state.pause_until and now >= state.pause_until:
         state.failed_hops = 0
         state.spent_streak = 0
@@ -1310,23 +1283,23 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
             state.pause_until = 0.0
             state.ok_streak += 1
             save_state(cfg.state_file, state)
-            # v4: interval adaptif — sehat beruntun = probe lebih
-            # renggang (hemat kuota bucket).
+            # Adaptive interval: a healthy streak probes less often
+            # (saves bucket quota).
             next_delay = max(adaptive_probe_interval(cfg, state.ok_streak),
                              retry_after)
             break
         state.ok_streak = 0
-        # Kelas rate (RPM generik): tunggu 30-60 dtk lalu probe ulang
-        # SEKALI dalam siklus ini; hop hanya bila rate bertahan atau
-        # berubah quota. Hop untuk RPM membakar identitas.
+        # Rate class (generic RPM): wait 30-60s and probe again ONCE in
+        # this cycle; hop only if the rate persists or turns into quota.
+        # Hopping for RPM burns identities.
         if classification == "rate" and not rate_retried:
             rate_retried = True
             wait_s = retry_after if 30 <= retry_after <= 60 else 45
             if back_at and 0 < back_at - now <= cfg.wait_for_back_s:
                 wait_s = int(back_at - now) + 5
             log("info", "rate_wait_reprobe", wait_s=wait_s,
-                note="rate generik (per-menit): tunggu lalu probe ulang "
-                     "sekali; hop hanya bila bertahan/berubah quota")
+                note="generic per-minute rate: wait and probe once more; "
+                     "hop only if it persists or becomes quota")
             if real_clock:
                 time.sleep(wait_s)
                 now = time.time()
@@ -1334,16 +1307,16 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
                 now += wait_s
             continue
         if classification == "rate":
-            # Rate bertahan sesudah tunggu: perlakukan sebagai quota.
+            # Rate persisted after the wait: treat it as quota.
             log("warn", "rate_persisted",
-                note="rate bertahan sesudah tunggu+reprobe; "
-                     "diperlakukan sebagai limit (hop boleh)")
+                note="rate persisted after wait+reprobe; "
+                     "treated as a limit (hop allowed)")
             classification = "limit"
         if classification in ("limit", "blocked"):
-            # Dedup streak per egress (hop_counted openhop): streak
-            # hanya naik bila hop sukses terjadi sejak verdict limit
-            # terakhir atau canon egress verdict berubah — verdict
-            # berulang di egress yang sama tanpa hop tidak menaikkan.
+            # Dedup the streak per egress: it only grows when a
+            # successful hop happened since the last limit verdict, or
+            # the egress canon changed. Repeated verdicts on the same
+            # egress without a hop do not grow it.
             canon_now = state.current_canon or state.streak_canon
             if state.spent_streak <= 0:
                 state.spent_streak = 1
@@ -1362,24 +1335,24 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
         next_delay = max(cfg.probe_interval_s, retry_after)
         if classification not in ("limit", "proxy", "blocked"):
             break
-        # Wait-for-back (openhop): egress spent yang kuotanya kembali
-        # sebentar lagi ditunggu dan diprobe ulang, bukan dilewati.
+        # Wait-for-back: an egress whose quota returns shortly is waited
+        # for and re-probed, not abandoned.
         if classification == "limit" and back_at and 0 < back_at - now <= cfg.wait_for_back_s:
             next_delay = int(back_at - now) + 5
             log("info", "wait_for_back", wait_s=next_delay,
-                note="kuota egress kembali sebentar lagi; tunggu lalu probe ulang, tanpa hop")
+                note="egress quota returns soon; wait and probe again without hopping")
             save_state(cfg.state_file, state)
             break
         if classification == "limit" and state.spent_streak >= cfg.max_failed_hops:
             state.pause_until = now + cfg.backoff_s
             log("error", "spent_pause",
-                note=f"{state.spent_streak} egress spent beruntun; pause {cfg.backoff_s} dtk "
-                     "sebelum perburuan berikutnya (ala FAILED_HOPS_MAX openhop)")
+                note=f"{state.spent_streak} spent egresses in a row; pausing {cfg.backoff_s}s "
+                     "before the next hunt")
         allowed, reason = decide_hop(classification, state, cfg, now)
         if not allowed:
             log("warn", "hop_skipped", reason=reason, body=snippet[:200])
-            # Jadwalkan probe berikutnya saat hop kembali boleh, bukan
-            # menunggu interval penuh.
+            # Schedule the next probe for when a hop is allowed again,
+            # not after the full interval.
             waits = [cfg.hunt_gap_s]
             if state.pause_until and now < state.pause_until:
                 waits.append(int(state.pause_until - now))
@@ -1409,15 +1382,15 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
         if not ok:
             if state.failed_hops >= cfg.max_failed_hops:
                 log("error", "hop_gave_up",
-                    note="batas hop gagal tercapai; guard berhenti hop, probe tetap jalan")
+                    note="failed-hop cap reached; guard stops hopping, probing continues")
             next_delay = cfg.backoff_s
             break
         rate_retried = False
         if hunt_hops >= cfg.max_hunt_hops:
             next_delay = cfg.reprobe_after_hop_s
             break
-        # Berburu dalam siklus yang sama (ip_probe): probe egress baru
-        # segera sesudah settle, bukan menunggu siklus berikutnya.
+        # Hunt within the same cycle: probe the new egress right after it
+        # settles instead of waiting for the next cycle.
         if real_clock:
             time.sleep(cfg.hunt_settle_s)
             now = time.time()
@@ -1425,19 +1398,19 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
             now += cfg.hunt_settle_s + cfg.hunt_gap_s
     if classification == "auth":
         log("error", "probe_auth_failed",
-            note="cek NINE_ROUTER_API_KEY / REQUIRE_API_KEY; hop tidak dilakukan")
+            note="check NINE_ROUTER_API_KEY / REQUIRE_API_KEY; no hop performed")
     elif classification == "gate":
         log("error", "probe_gate_rejected",
-            note="FreeTierError/gate OpenCode menolak bentuk request; "
-                 "rotasi IP tidak akan memperbaiki — periksa versi 9Router/executor",
+            note="FreeTierError/OpenCode gate rejected the request shape; "
+                 "IP rotation cannot fix this - check the 9Router/executor version",
             body=snippet[:200])
     elif classification == "upstream":
         log("warn", "probe_upstream_error", http_status=status)
     elif classification == "unavailable":
         log("error", "probe_models_unavailable",
-            note="semua kandidat model free membalas unavailable; "
-                 "hop tidak dilakukan — cek lineup OpenCode Free "
-                 "di dashboard 9Router", body=snippet[:200])
+            note="all free model candidates returned unavailable; "
+                 "no hop performed - check the OpenCode Free lineup "
+                 "in the 9Router dashboard", body=snippet[:200])
     return {"classification": classification, "http_status": status,
             "model_used": model_used, "used_stream": used_stream,
             "hopped": hopped, "hop_ok": hop_ok, "next_delay_s": int(next_delay),
@@ -1446,7 +1419,7 @@ def probe_cycle(cfg: Config, state: HopState, last_working_model: str = "",
             "hunt_hops": hunt_hops}
 
 def touch_heartbeat(cfg: Config) -> None:
-    """Tulis file heartbeat untuk HEALTHCHECK Docker guard."""
+    """Write the heartbeat file for the Docker HEALTHCHECK."""
     try:
         path = os.path.join(os.path.dirname(cfg.state_file) or ".", "heartbeat")
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -1457,7 +1430,7 @@ def touch_heartbeat(cfg: Config) -> None:
 
 
 # --------------------------------------------------------------------------
-# Loop utama
+# Main loop
 # --------------------------------------------------------------------------
 
 
@@ -1468,21 +1441,21 @@ def run(cfg: Config) -> int:
         probe_enabled=cfg.probe_enabled, probe_interval_s=cfg.probe_interval_s)
     if not cfg.router_api_key:
         log("warn", "no_router_api_key",
-            note="NINE_ROUTER_API_KEY kosong; probe akan gagal auth bila 9Router REQUIRE_API_KEY=true")
+            note="NINE_ROUTER_API_KEY is empty; probes will fail auth if 9Router REQUIRE_API_KEY=true")
     if not cfg.hop_token:
-        log("warn", "no_hop_token", note="HOP_TOKEN kosong; control endpoint egress harus menolak request tanpa token")
+        log("warn", "no_hop_token", note="HOP_TOKEN is empty; the egress control endpoint must reject requests without a token")
 
     last_health_ok: bool | None = None
-    last_working_model = ""  # model terakhir yang memberi vonis ok/limit
+    last_working_model = ""  # last model that returned ok/limit
     next_probe = 0.0
     next_watchdog = 0.0
     next_logs_poll = 0.0
     admin = RouterAdmin(cfg) if (cfg.watchdog_enabled or cfg.logs_poll_enabled) else None
     if cfg.watchdog_enabled and not cfg.router_password:
         log("error", "watchdog_no_password",
-            note="ROUTER_PASSWORD kosong — watchdog pool tidak bisa login "
-                 "dashboard. Pool yang ter-deactivate akan bocor direct "
-                 "tanpa terdeteksi. Set ROUTER_PASSWORD di env guard.")
+            note="ROUTER_PASSWORD is empty; the pool watchdog cannot log in "
+                 "to the dashboard. A deactivated pool will leak directly "
+                 "undetected. Set ROUTER_PASSWORD in the guard environment.")
 
     while True:
         now = time.time()

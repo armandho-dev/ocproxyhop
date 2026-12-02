@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Test persistensi registry burnt melewati restart (v4).
+"""Verify the burnt registry survives a restart.
 
-Dua registry burnt hidup di volume Docker:
-  - egress-state.json di warp-state (/var/lib/ocproxyhop/warp),
-    ditulis egress.save_state (control/entrypoint), dibaca
+Two burnt registries live in Docker volumes:
+  - egress-state.json in warp-state (/var/lib/ocproxyhop/warp),
+    written by egress.save_state (control/entrypoint), read by
     egress.load_state;
-  - state.json guard di guard-state (/var/lib/ocproxyhop/guard),
-    ditulis guard.save_state, dibaca guard.load_state.
+  - state.json for the guard in guard-state (/var/lib/ocproxyhop/guard),
+    written by guard.save_state, read by guard.load_state.
 
-"Restart" disimulasikan dengan save -> load baru dari file yang sama
-(termasuk reload modul egress untuk membuktikan tidak ada state
-memori yang ikut terbawa). Entri + TTL reset 01:05 UTC harus utuh;
-entri kedaluwarsa harus ter-prune saat load dan hasil prune harus
-ikut terpersistensi pada save berikutnya.
+A restart is simulated with save -> fresh load from the same file
+(including a module reload to prove no in-memory state is carried over).
+Entries and their 01:05 UTC reset TTL must survive; expired entries must
+be pruned on load, and the pruned result must persist on the next save.
 """
 
 import importlib
@@ -30,7 +29,7 @@ import egress  # noqa: E402
 import guard  # noqa: E402
 
 COMPOSE = os.path.join(os.path.dirname(__file__), "..",
-                       "docker-compose.proxy.yml")
+                       "docker-compose.yml")
 DAY = 86400
 
 
@@ -38,7 +37,7 @@ class TestEgressBurntPersistence(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = os.path.join(self.tmp.name, "egress-state.json")
-        # 2026-12-01T18:00:00Z — di tengah hari UTC.
+        # 2026-12-01T18:00:00Z, mid-day UTC.
         self.now = 1796148000.0
         assert time.gmtime(self.now).tm_hour == 18
 
@@ -50,14 +49,14 @@ class TestEgressBurntPersistence(unittest.TestCase):
         key = egress.mark_burnt(state, "2606:4700:110:1234::2", now=self.now)
         self.assertEqual(key, "2606:4700:110:1234::")
         expected_ttl = egress.next_free_reset(self.now)
-        # TTL = 01:05 UTC hari berikutnya persis.
+        # TTL = exactly 01:05 UTC the next day.
         self.assertEqual(expected_ttl % DAY, 3900)
         self.assertEqual(time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                        time.gmtime(expected_ttl)),
                          "2026-12-02T01:05:00Z")
         egress.save_state(state, self.path, now=self.now)
 
-        # Simulasi restart proses: reload modul, load dari file saja.
+        # Simulate a process restart: reload the module, load from disk only.
         importlib.reload(egress)
         loaded = egress.load_state(self.path, now=self.now + 60)
         self.assertEqual(loaded["burnt"], {key: expected_ttl})
@@ -79,15 +78,15 @@ class TestEgressBurntPersistence(unittest.TestCase):
                           until=self.now + 600, now=self.now)
         egress.save_state(state, self.path, now=self.now)
 
-        # Restart sesudah entri pendek kedaluwarsa (tapi sebelum reset
-        # harian): load harus mem-prune yang kedaluwarsa saja.
+        # Restart after the short entry expires (but before the daily
+        # reset): load must prune only the expired entry.
         later = self.now + 3600
         loaded = egress.load_state(self.path, now=later)
         self.assertEqual(list(loaded["burnt"].keys()), ["192.0.2.10"])
         self.assertFalse(egress.is_burnt(loaded, "198.51.100.7", now=later))
 
-        # Save berikutnya (mis. init-state entrypoint saat start)
-        # mempersistensikan hasil prune ke file.
+        # The next save (for example init-state in the entrypoint)
+        # persists the pruned result to disk.
         egress.save_state(loaded, self.path, now=later)
         with open(self.path, encoding="utf-8") as f:
             on_disk = json.load(f)
@@ -145,7 +144,7 @@ class TestGuardBurntPersistence(unittest.TestCase):
 
 
 class TestVolumeMounts(unittest.TestCase):
-    """Path state harus berada di volume compose, bukan layer container."""
+    """State paths must live in the compose volume, not the container layer."""
 
     @classmethod
     def setUpClass(cls):
@@ -154,7 +153,7 @@ class TestVolumeMounts(unittest.TestCase):
 
     def test_state_volume_covers_egress_state(self):
         self.assertIn("ocproxyhop-state:/var/lib/ocproxyhop", self.compose)
-        # Default egress STATE_DIR harus di bawah mount itu.
+        # The default egress STATE_DIR must sit under that mount.
         normalized = egress.EGRESS_STATE_FILE.replace("\\", "/")
         self.assertTrue(
             normalized.startswith("/var/lib/ocproxyhop/warp/")

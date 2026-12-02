@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Unit test guard ocproxyhop — stdlib unittest, tanpa Docker/network.
+"""ocproxyhop guard unit tests: stdlib unittest, no Docker or network.
 
-Jalankan:  python3 -m unittest discover -s tests -v
-       atau: python3 tests/test_guard.py
+Run:  python3 -m unittest discover -s tests -v
+  or: python3 tests/test_guard.py
 """
 
 import os
@@ -40,7 +40,7 @@ class TestClassify(unittest.TestCase):
         self.assertEqual(guard.classify_response(404, "something else"), "unknown")
 
     def test_model_unavailable_is_unavailable(self):
-        # Terverifikasi live 2026-12-01: model free lama membalas 400 ini.
+        # The old free model used to return this 400 upstream.
         body = '{"error":{"type":"server_error","message":"Upstream request failed: Model is unavailable."}}'
         self.assertEqual(guard.classify_response(400, body), "unavailable")
 
@@ -92,7 +92,7 @@ class TestProbeFallback(unittest.TestCase):
         self.cfg = guard.Config()
 
     def test_stream_variant_rescues_protocol_model(self):
-        # Model hanya menerima stream: non-stream unavailable, stream 429.
+        # Stream-only model: non-stream returns unavailable, stream returns 429.
         def fake(model, stream):
             if model == "oc/jev-1.13-free" and stream:
                 return ("limit", 429, "FreeUsageLimitError", 0)
@@ -195,14 +195,15 @@ class TestRecordHop(unittest.TestCase):
 
     def test_prefix64(self):
         self.assertEqual(guard.prefix64("2606:4700:4700:1234:5678::1"), "2606:4700:4700:1234::")
-        # Bentuk terkompresi harus memberi /64 yang sama (bug v1: split ":")
+        # The compressed form must produce the same /64 (an old split(":")
+        # bug returned a different prefix).
         self.assertEqual(guard.prefix64("2606:4700:4700:1234::1"), "2606:4700:4700:1234::")
         self.assertEqual(guard.prefix64("2606:4700::1"), "2606:4700::")
         self.assertEqual(guard.prefix64("104.28.1.2"), "104.28.1.2")
         self.assertEqual(guard.prefix64(""), "")
 
     def test_stream_200_with_limit_error_is_limit(self):
-        # Varian stream:true membalas 200 dengan event error di body SSE.
+        # The stream:true variant returns 200 with an error event in the SSE body.
         body = 'data: {"error":{"type":"FreeUsageLimitError","message":"Rate limit exceeded"}}\n\n'
         self.assertEqual(guard.classify_response(200, body), "limit")
 

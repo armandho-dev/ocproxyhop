@@ -1,4 +1,4 @@
-"""Tes watchdog Proxy Pool 9Router + probe adaptif/anggaran (v4)."""
+"""9Router Proxy Pool watchdog + adaptive probe/budget tests."""
 import os
 import sys
 import tempfile
@@ -19,7 +19,7 @@ def make_cfg(**kw):
 
 
 class FakeAdmin:
-    """Mock API dashboard 9Router: pool/settings/test bisa diprogram."""
+    """Mock 9Router dashboard API: pool/settings/test results are scriptable."""
 
     def __init__(self, pool=None, bound_id=None, test_results=None):
         self.cookie = "auth_token=fake"
@@ -46,7 +46,7 @@ class FakeAdmin:
         if method == "POST" and path.endswith("/test"):
             ok = self.test_results.pop(0) if self.test_results else True
             if not ok and self.pool:
-                # 9Router menonaktifkan pool saat test gagal (v2 live).
+                # 9Router deactivates the pool when a test fails.
                 self.pool = dict(self.pool, isActive=False)
             return 200, {"ok": ok, "status": 200 if ok else 502,
                          "error": "" if ok else "proxy connect failed"}
@@ -128,7 +128,7 @@ class TestWatchdogCycle(unittest.TestCase):
         self.assertTrue(admin.pool["strictProxy"])
 
     def test_binding_repaired(self):
-        admin = FakeAdmin(pool=healthy_pool(), bound_id="pool-lain")
+        admin = FakeAdmin(pool=healthy_pool(), bound_id="other-pool")
         res = self.run_wd(admin)
         self.assertTrue(res["ok"])
         self.assertIn("binding_fixed", res["repaired"])
@@ -143,8 +143,8 @@ class TestWatchdogCycle(unittest.TestCase):
         self.assertEqual(admin.bound_id, "pool-1")
 
     def test_healthy_pool_not_tested_routinely(self):
-        # Test rutin dilarang: test gagal sesaat menonaktifkan pool
-        # sehat. Pool sehat -> watchdog tidak memanggil test sama sekali.
+        # Routine tests are forbidden: a transient test failure deactivates
+        # a healthy pool. A healthy pool -> the watchdog never calls test.
         admin = FakeAdmin(pool=healthy_pool(), bound_id="pool-1",
                           test_results=[False])
         res = self.run_wd(admin)
@@ -159,7 +159,7 @@ class TestWatchdogCycle(unittest.TestCase):
         self.assertIn("pool_reactivated_after_test", res["repaired"])
         self.assertIn("pool_test_ok_after_hop", res["repaired"])
         self.assertEqual(len(self.hops), 1)
-        self.assertTrue(admin.pool["isActive"])  # tidak bocor direct
+        self.assertTrue(admin.pool["isActive"])  # no direct leak
 
     def test_test_fail_persistent_degraded_but_fail_closed(self):
         admin = FakeAdmin(pool=dict(healthy_pool(), isActive=False),
@@ -168,7 +168,7 @@ class TestWatchdogCycle(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertTrue(res["degraded"])
         self.assertTrue(self.state.watchdog_degraded)
-        # Pool dipertahankan aktif+strict: 502 fail-closed, bukan direct.
+        # Pool kept active+strict: fail-closed 502, not direct.
         self.assertTrue(admin.pool["isActive"])
         self.assertTrue(admin.pool["strictProxy"])
 
@@ -225,7 +225,7 @@ class TestRotateStrategyAndLogs(unittest.TestCase):
         self.state.last_probe_end_at = 1000.0
         self.assertTrue(guard.logs_poll_cycle(
             self.cfg, self.state, admin=LogsAdmin(), now=2100.0))
-        # Id yang sama tidak memicu lagi.
+        # The same id does not trigger again.
         self.assertFalse(guard.logs_poll_cycle(
             self.cfg, self.state, admin=LogsAdmin(), now=2200.0))
 
@@ -274,7 +274,7 @@ class TestAdaptiveProbe(unittest.TestCase):
         state.probes_today = 2
         ok, reason = guard.probe_budget_ok(cfg, state, now=day1 + 60)
         self.assertFalse(ok)
-        self.assertIn("anggaran", reason)
+        self.assertIn("budget", reason)
         ok, _ = guard.probe_budget_ok(cfg, state, now=day1 + 86400)
         self.assertTrue(ok)
         self.assertEqual(state.probes_today, 0)
@@ -285,7 +285,7 @@ class TestAdaptiveProbe(unittest.TestCase):
         ok, _ = guard.probe_budget_ok(cfg, state, now=1764547200.0)
         self.assertTrue(ok)
 
-    def test_state_roundtrip_v4_fields(self):
+    def test_state_roundtrip_extra_fields(self):
         state = guard.HopState(ok_streak=3, probes_today=7,
                                probe_day="2026-12-01", watchdog_degraded=True,
                                last_watchdog_at=123.0)

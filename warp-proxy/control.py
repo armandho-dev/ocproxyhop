@@ -169,9 +169,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(payload, dict):
                     raise ValueError("body must be an object")
         except Exception:
-            return self._send(400, {"ok": False, "error": "body JSON tidak valid"})
+            return self._send(400, {"ok": False, "error": "invalid JSON body"})
         if not _hop_lock.acquire(blocking=False):
-            return self._send(409, {"ok": False, "error": "hop lain sedang berjalan"})
+            return self._send(409, {"ok": False, "error": "another hop is running"})
         try:
             result = request_hop(payload)
         finally:
@@ -182,7 +182,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> int:
     if not TOKEN and os.environ.get("ALLOW_NO_HOP_TOKEN") != "1":
         log("missing_token",
-            error="HOP_TOKEN kosong; entrypoint harus menolak start")
+            error="HOP_TOKEN is empty; the entrypoint must refuse to start")
         return 2
     thread = threading.Thread(target=reconciler, name="warp-reconciler",
                               daemon=True)

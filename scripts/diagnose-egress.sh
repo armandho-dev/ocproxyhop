@@ -1,17 +1,7 @@
 #!/bin/sh
-# diagnose-egress.sh — diagnosis egress WARP MASQUE (satu-satunya jalur).
-#
-# Cara pakai:
-#   ./scripts/diagnose-egress.sh           # dari host (port publish 1080)
-#   ./scripts/diagnose-egress.sh docker    # lewat container (paling lengkap)
-#
-# Keadaan yang dibedakan:
-#   A. UDP keluar diblokir jaringan -> MASQUE HTTP/3 gagal; pakai
-#      MASQUE_HTTP2=1 (TCP/443) atau MASQUE_UPSTREAM_PROXY.
-#   B. usque/control mati         -> cek log container, restart.
-#   C. Tunnel hidup tapi egress tidak sehat (handshake/endpoint) ->
-#      cek log usque; WARP tetap fail-closed.
-#   D. Sehat                     -> trace lewat front proxy memberi warp=on.
+# Diagnose the WARP MASQUE egress.
+#   ./scripts/diagnose-egress.sh          # host (published port 1080)
+#   ./scripts/diagnose-egress.sh docker   # from inside the container
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -21,12 +11,11 @@ MODE="${1:-host}"
 CONTAINER="${OC_PROXYHOP_CONTAINER:-ocproxyhop}"
 TRACE_URL="${TRACE_URL:-https://cloudflare.com/cdn-cgi/trace}"
 
-verdict() { echo ""; echo "== KESIMPULAN: $* =="; }
+verdict() { echo ""; echo "== RESULT: $* =="; }
 
 udp_dns_test() {
-  # UDP DNS yang gagal adalah bukti kuat UDP keluar diblokir. UDP DNS
-  # yang berhasil tidak membuktikan port WARP terbuka, tapi membuktikan
-  # UDP tidak diblokir total.
+  # A failed UDP DNS query strongly suggests outbound UDP is blocked. A
+  # successful query does not prove the WARP port is open.
   python3 - <<'PYEOF'
 import socket, struct, sys
 def query(server):
@@ -45,46 +34,46 @@ def query(server):
     finally:
         s.close()
 ok = query("1.1.1.1") or query("8.8.8.8")
-print("UDP-DNS-OK" if ok else "UDP-DNS-GAGAL")
+print("UDP-DNS-OK" if ok else "UDP-DNS-FAILED")
 sys.exit(0 if ok else 1)
 PYEOF
 }
 
 if [ "$MODE" = "docker" ]; then
   command -v docker >/dev/null 2>&1 || {
-    echo "docker tidak ditemukan; jalankan tanpa argumen untuk mode host." >&2
+    echo "docker not found; run without arguments for host mode." >&2
     exit 1
   }
   docker inspect "$CONTAINER" >/dev/null 2>&1 || {
-    echo "container '$CONTAINER' tidak ditemukan (set OC_PROXYHOP_CONTAINER)." >&2
+    echo "container '$CONTAINER' not found (set OC_PROXYHOP_CONTAINER)." >&2
     exit 1
   }
 
-  echo "== status egress (control 127.0.0.1:18080) =="
+  echo "== egress status (control 127.0.0.1:18080) =="
   docker exec "$CONTAINER" sh -c \
     'curl -fsS -H "Authorization: Bearer $(cat /var/lib/ocproxyhop/hop-token)" \
-       http://127.0.0.1:18080/status' 2>/dev/null || echo "(status tidak menjawab)"
+       http://127.0.0.1:18080/status' 2>/dev/null || echo "(status did not respond)"
 
   echo ""
-  echo "== trace lewat front proxy (127.0.0.1:1080) =="
+  echo "== trace through the front proxy (127.0.0.1:1080) =="
   TRACE=$(docker exec "$CONTAINER" sh -c \
     'curl -fsS -x http://127.0.0.1:1080 \
        -U "${PROXY_USER:-ocproxyhop}:${PROXY_PASS:-$(cat /var/lib/ocproxyhop/proxy-pass 2>/dev/null)}" \
        --max-time 20 "$0"' "$TRACE_URL" 2>/dev/null || echo '')
-  echo "$TRACE" | grep -E '^(ip|warp|colo)=' || echo "(front proxy tidak memberi egress)"
+  echo "$TRACE" | grep -E '^(ip|warp|colo)=' || echo "(front proxy returned no egress)"
 
   echo ""
-  echo "== proses usque =="
+  echo "== usque process =="
   docker exec "$CONTAINER" sh -c \
-    'ps -o pid,etime,args 2>/dev/null | grep "[u]sque" || echo "(usque tidak berjalan)"'
+    'ps -o pid,etime,args 2>/dev/null | grep "[u]sque" || echo "(usque is not running)"'
 
   echo ""
-  echo "== log usque terakhir =="
+  echo "== recent usque log =="
   docker exec "$CONTAINER" sh -c \
-    'tail -n 8 /var/lib/ocproxyhop/warp/masque/usque.log 2>/dev/null || echo "(belum ada log)"'
+    'tail -n 8 /var/lib/ocproxyhop/warp/masque/usque.log 2>/dev/null || echo "(no log yet)"'
 
   echo ""
-  echo "== uji UDP keluar (DNS UDP dari container) =="
+  echo "== outbound UDP test (DNS from the container) =="
   UDP_OUT=$(docker exec "$CONTAINER" python3 -c "
 import socket, struct
 packet = struct.pack('>HHHHHH', 0x1234, 0x0100, 1, 0, 0, 0)
@@ -95,19 +84,19 @@ s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(4)
 try:
     s.sendto(packet, ('1.1.1.1', 53)); s.recvfrom(512); print('UDP-DNS-OK')
 except Exception as e:
-    print('UDP-DNS-GAGAL', e)
-" 2>/dev/null || echo "UDP-DNS-GAGAL (exec gagal)")
+    print('UDP-DNS-FAILED', e)
+" 2>/dev/null || echo "UDP-DNS-FAILED (exec failed)")
   echo "$UDP_OUT"
   echo ""
 
   if echo "$TRACE" | grep -q '^warp=on$'; then
-    verdict "D. Egress WARP MASQUE sehat (warp=on)."
-  elif echo "$UDP_OUT" | grep -q 'UDP-DNS-GAGAL'; then
-    verdict "A. UDP keluar tampaknya diblokir. Set MASQUE_HTTP2=1 (TCP/443), atau MASQUE_UPSTREAM_PROXY bila jaringan memaksa HTTP proxy."
+    verdict "WARP MASQUE egress is healthy (warp=on)."
+  elif echo "$UDP_OUT" | grep -q 'UDP-DNS-FAILED'; then
+    verdict "Outbound UDP appears blocked. Set MASQUE_HTTP2=1 (TCP/443), or MASQUE_UPSTREAM_PROXY if the network requires an HTTP proxy."
   elif [ -z "$TRACE" ]; then
-    verdict "B/C. Front proxy tidak memberi egress. Cek: docker logs $CONTAINER; status egress dan log usque di atas."
+    verdict "The front proxy returned no egress. Check: docker logs $CONTAINER; egress status and usque log above."
   else
-    verdict "C. Egress menjawab tapi bukan WARP (warp bukan on). Cek log usque dan kredensial front proxy."
+    verdict "Egress responds but is not WARP (warp is not on). Check the usque log and front proxy credentials."
   fi
 else
   PROXY_HOST="${PROXY_PUBLISH_ADDR:-127.0.0.1}"
@@ -119,7 +108,7 @@ else
     PASS=$(docker exec "$CONTAINER" cat /var/lib/ocproxyhop/proxy-pass 2>/dev/null || true)
   fi
 
-  echo "== trace lewat front proxy ($PROXY) =="
+  echo "== trace through the front proxy ($PROXY) =="
   if [ -n "$PASS" ]; then
     TRACE=$(curl -fsS -x "$PROXY" -U "$USER:$PASS" --max-time 20 \
       "$TRACE_URL" 2>/dev/null || echo '')
@@ -127,21 +116,21 @@ else
     TRACE=$(curl -fsS -x "$PROXY" -U "$USER:" --max-time 20 \
       "$TRACE_URL" 2>/dev/null || echo '')
   fi
-  echo "$TRACE" | grep -E '^(ip|warp|colo)=' || echo "(front proxy tidak menjawab dari host)"
+  echo "$TRACE" | grep -E '^(ip|warp|colo)=' || echo "(front proxy did not respond from the host)"
 
   echo ""
-  echo "== uji UDP keluar (DNS UDP dari host) =="
+  echo "== outbound UDP test (DNS from the host) =="
   UDP_OUT=$(udp_dns_test || true)
   echo "$UDP_OUT"
   echo ""
 
   if echo "$TRACE" | grep -q '^warp=on$'; then
-    verdict "D. Egress WARP MASQUE sehat (warp=on)."
-  elif echo "$UDP_OUT" | grep -q 'UDP-DNS-GAGAL'; then
-    verdict "A. UDP keluar tampaknya diblokir. Set MASQUE_HTTP2=1 (TCP/443), atau MASQUE_UPSTREAM_PROXY. Untuk diagnosis container: ./scripts/diagnose-egress.sh docker"
+    verdict "WARP MASQUE egress is healthy (warp=on)."
+  elif echo "$UDP_OUT" | grep -q 'UDP-DNS-FAILED'; then
+    verdict "Outbound UDP appears blocked. Set MASQUE_HTTP2=1 (TCP/443), or MASQUE_UPSTREAM_PROXY. For container checks: ./scripts/diagnose-egress.sh docker"
   elif [ -z "$TRACE" ]; then
-    verdict "B. Front proxy tidak menjawab. Cek container + port publish, atau jalankan: ./scripts/diagnose-egress.sh docker"
+    verdict "The front proxy did not respond. Check the container and published port, or run: ./scripts/diagnose-egress.sh docker"
   else
-    verdict "C. Egress menjawab tapi warp bukan on. Cek log usque: ./scripts/diagnose-egress.sh docker"
+    verdict "Egress responds but warp is not on. Check the usque log: ./scripts/diagnose-egress.sh docker"
   fi
 fi

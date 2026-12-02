@@ -1,20 +1,8 @@
-# ocproxyhop-proxy — satu image untuk Proxy Pools 9Router.
-#
-# Untuk stack 9Router yang sudah jalan terpisah. Container ini
-# menemukan 9Router lewat Docker socket dan otomatis gabung ke
-# network-nya, lalu menjadi proxy yang dipakai fitur Proxy Pools
-# bawaan 9Router. Saat start ia auto-register: login dashboard
-# 9Router -> buat Proxy Pool "ocproxyhop" (strictProxy, bind
-# OpenCode Free saja) -> API key guard -> guard jalan. 9Router
-# tidak diubah sama sekali.
-#
-# Egress hanya WARP MASQUE lewat usque. Tidak ada Tor, WireGuard,
-# proxy custom, atau fallback direct: tunnel mati = request gagal
-# (fail-closed), bukan keluar dari IP asli.
+# ocproxyhop image: Go supervisor and front proxy, Python WARP egress and guard.
+# Egress is WARP MASQUE only. There is no direct fallback.
 ARG ALPINE_IMAGE=docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
-# Go core: autosetup/discovery, front proxy, supervisor. Static build so the
-# runtime image stays Alpine + Python (WARP egress and guard are Python).
+# Static Go build; the runtime image stays Alpine + Python.
 FROM --platform=$BUILDPLATFORM golang:1.23-alpine AS gobuild
 WORKDIR /src
 COPY go.mod ./
@@ -50,13 +38,11 @@ ENV PYTHONUNBUFFERED=1 \
 RUN apk add --no-cache python3 curl ca-certificates tini \
     && python3 --version
 
-# usque (WARP MASQUE Connect-IP). Zip rilis resmi diverifikasi terhadap
-# checksums.txt rilis yang sama (hash pin cocok dengan checksums.txt DAN file
-# unduhan, dicek 2026-12-01). Ekstrak hanya binary usque via zipfile stdlib.
+# Pinned usque release; the archive is verified before extraction.
 RUN set -eu; \
     arch="${TARGETARCH:-amd64}"; \
     if [ "$arch" != "amd64" ]; then \
-      echo "usque pin hanya untuk linux_amd64; tambahkan versi + SHA-256 $arch dulu" >&2; \
+      echo "usque is pinned for linux_amd64 only; add a version and SHA-256 for $arch first" >&2; \
       exit 1; \
     fi; \
     curl -fsSL -o /tmp/usque.zip \
@@ -85,10 +71,7 @@ USER ocproxyhop
 WORKDIR /opt/ocproxyhop
 VOLUME ["/var/lib/ocproxyhop"]
 
-# 1080 = front proxy (HTTP CONNECT + SOCKS5). Utamanya diakses
-# 9Router lewat network yang di-join otomatis; compose juga
-# mempublish port ini ke host sebagai fallback. Front proxy
-# selalu memakai auth user/password.
+# Front proxy, normally reached over the shared Docker network.
 EXPOSE 1080
 
 HEALTHCHECK --interval=30s --timeout=15s --start-period=240s --retries=3 \

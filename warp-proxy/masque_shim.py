@@ -1,23 +1,20 @@
 #!/usr/bin/env python3
 """CONNECT-rewrite shim for usque MASQUE behind an upstream HTTP proxy.
 
-Why this exists (proven in the Muse VM, 2026-12-01): usque's HTTP/2
-path honours HTTPS_PROXY via http.ProxyFromEnvironment. With a proxy,
-the transport CONNECTs to the connect-URI authority
-(cloudflareaccess.com:443); the proxy resolves that hostname to a
-regular Cloudflare Access backend, not the MASQUE endpoint
-(162.159.198.2), so usque's endpoint public-key pinning fails
-("remote endpoint has a different public key"). Rewriting the CONNECT
-target to the endpoint IP from the usque config makes TLS+pinning
-talk to the real MASQUE endpoint; warp=on then verifies.
+usque's HTTP/2 path honours HTTPS_PROXY. With a proxy, the transport
+CONNECTs to the connect-URI authority (cloudflareaccess.com:443); the proxy
+resolves that hostname to a regular Cloudflare Access backend, not the MASQUE
+endpoint, so usque's endpoint public-key pinning fails. Rewriting the CONNECT
+target to the endpoint IP from the usque config makes TLS and pinning talk to
+the real MASQUE endpoint.
 
-Only needed when MASQUE_UPSTREAM_PROXY is set (networks that force an
-HTTP proxy). Without an upstream proxy usque dials the endpoint
-directly and this shim must not run.
+Only needed when MASQUE_UPSTREAM_PROXY is set (networks that force an HTTP
+proxy). Without an upstream proxy usque dials the endpoint directly and this
+shim must not run.
 
-Binds 127.0.0.1 only. The endpoint IP is re-read from the usque
-config on every CONNECT so a hop (new registration, possibly new
-endpoint) needs no shim restart.
+Binds 127.0.0.1 only. The endpoint IP is re-read from the usque config on
+every CONNECT, so a hop (new registration, possibly new endpoint) needs no
+shim restart.
 """
 
 import json
@@ -158,7 +155,7 @@ def parse_upstream(url):
 def main():
     upstream_url = os.environ.get("MASQUE_UPSTREAM_PROXY", "").strip()
     if not upstream_url:
-        print("masque_shim: MASQUE_UPSTREAM_PROXY kosong, keluar",
+        print("masque_shim: MASQUE_UPSTREAM_PROXY is empty, exiting",
               file=sys.stderr)
         return 2
     upstream_host, upstream_port = parse_upstream(upstream_url)

@@ -1,13 +1,6 @@
 #!/bin/sh
-# ocproxyhop egress entrypoint — WARP MASQUE only.
-#
-# Started by the Go supervisor as the "egress" child. It writes the upstream
-# document the Go front proxy reads, then runs control.py in the foreground.
-# control.py owns the reconcile loop: keep usque alive, repair a dead tunnel,
-# rotate to a fresh WARP identity after repeated failures or a quota hop.
-#
-# There is no direct path and no fallback provider. If usque is not healthy,
-# /healthz is 503 and the front proxy refuses every connection (fail-closed).
+# Egress entrypoint: write the upstream document, then run the MASQUE control loop.
+# If usque is not healthy, the front proxy fails closed.
 set -eu
 
 WARP_STATE_DIR="${WARP_STATE_DIR:-${OC_PROXYHOP_STATE_DIR:+$OC_PROXYHOP_STATE_DIR/warp}}"
@@ -25,25 +18,24 @@ log() { echo "[egress] $*"; }
 fail() { echo "[egress] ERROR: $*" >&2; exit 1; }
 
 if [ -z "${HOP_TOKEN:-}" ] && [ "${ALLOW_NO_HOP_TOKEN:-}" != "1" ]; then
-  fail "HOP_TOKEN kosong. Set HOP_TOKEN (openssl rand -hex 32), atau ALLOW_NO_HOP_TOKEN=1 hanya untuk dev lokal."
+  fail "HOP_TOKEN is empty. Set HOP_TOKEN (openssl rand -hex 32), or ALLOW_NO_HOP_TOKEN=1 for local development."
 fi
 
-mkdir -p "$WARP_STATE_DIR" || fail "tidak bisa membuat $WARP_STATE_DIR"
+mkdir -p "$WARP_STATE_DIR" || fail "cannot create $WARP_STATE_DIR"
 if ! (umask 077; touch "$WARP_STATE_DIR/.writable-test" 2>/dev/null); then
-  fail "$WARP_STATE_DIR tidak bisa ditulis user $(id -un) (uid $(id -u)). Volume harus dimiliki user runtime ocproxyhop."
+  fail "$WARP_STATE_DIR is not writable by $(id -un) (uid $(id -u)); the volume must be owned by the runtime user"
 fi
 rm -f "$WARP_STATE_DIR/.writable-test"
 umask 077
 
 if ! command -v "$USQUE_BIN" >/dev/null 2>&1; then
-  log "PERINGATAN: binary $USQUE_BIN tidak ditemukan — egress akan degraded (fail-closed) sampai image diperbaiki"
+  log "WARNING: $USQUE_BIN not found; egress stays degraded until the image is fixed"
 fi
 if [ -n "${MASQUE_UPSTREAM_PROXY:-}" ]; then
-  log "MASQUE_UPSTREAM_PROXY=$MASQUE_UPSTREAM_PROXY (mode HTTP/2 + proxy hulu)"
+  log "MASQUE_UPSTREAM_PROXY=$MASQUE_UPSTREAM_PROXY (HTTP/2 with upstream proxy)"
   python3 "$OC_PROXYHOP_HOME/masque_shim.py" &
   SHIM_PID=$!
-  # usque connects to the shim immediately on start; wait for the listen socket
-  # instead of racing it with a "connection refused".
+  # Wait for the listen socket instead of racing usque with a refused connection.
   i=0
   shim_ready=0
   while [ "$i" -lt 50 ]; do
@@ -52,22 +44,20 @@ if [ -n "${MASQUE_UPSTREAM_PROXY:-}" ]; then
       break
     fi
     if ! kill -0 "$SHIM_PID" 2>/dev/null; then
-      fail "masque_shim berhenti saat start"
+      fail "masque_shim exited during startup"
     fi
     i=$((i + 1))
     sleep 0.1
   done
-  [ "$shim_ready" = "1" ] || fail "masque_shim tidak listen di 127.0.0.1:${MASQUE_SHIM_PORT:-18081}"
+  [ "$shim_ready" = "1" ] || fail "masque_shim is not listening on 127.0.0.1:${MASQUE_SHIM_PORT:-18081}"
 fi
 
-# The Go front proxy reads this document on every connection. Writing it before
-# control starts means the first connection already knows the MASQUE SOCKS port.
+# The front proxy reads this on every connection; write it before control starts.
 python3 "$OC_PROXYHOP_HOME/egress.py" write-upstreams "$MASQUE_SOCKS_PORT" >/dev/null \
-  || fail "gagal menulis upstreams.json"
-# Preserve the burnt /64 registry and epoch across restarts; only the live
-# health verdict is reset so a stale "healthy" cannot outlive a container boot.
+  || fail "failed to write upstreams.json"
+# Keep the burnt registry and epoch across restarts; only health is reset.
 python3 "$OC_PROXYHOP_HOME/egress.py" init-state degraded >/dev/null \
-  || fail "gagal menulis egress-state.json"
+  || fail "failed to write egress-state.json"
 
-log "WARP MASQUE saja: SOCKS 127.0.0.1:$MASQUE_SOCKS_PORT, control $CONTROL_HOST:$CONTROL_PORT"
+log "WARP MASQUE only: SOCKS 127.0.0.1:$MASQUE_SOCKS_PORT, control $CONTROL_HOST:$CONTROL_PORT"
 exec python3 "$OC_PROXYHOP_HOME/control.py"

@@ -233,7 +233,7 @@ class _Lock:
                     return self
                 except OSError:
                     pass
-            raise _Busy(f"repair/hop lain sedang berjalan ({self.path})")
+            raise _Busy(f"another repair/hop is running ({self.path})")
 
     def __exit__(self, *_exc):
         if self.held:
@@ -606,7 +606,7 @@ def masque_hop(state: dict | None = None, back_at: float = 0.0,
             except OSError as exc:
                 return {"ok": False, "provider": "masque",
                         "old_ip": old_ip, "new_ip": "",
-                        "error": f"backup config gagal: {exc}"}
+                        "error": f"config backup failed: {exc}"}
 
         def rollback(error: str) -> dict:
             if had_config and os.path.isfile(backup):
@@ -640,16 +640,16 @@ def masque_hop(state: dict | None = None, back_at: float = 0.0,
         last_error = ""
         for attempt in range(1, max_register_tries + 1):
             if not register_masque(staging):
-                last_error = "registrasi MASQUE baru gagal"
+                last_error = "new MASQUE registration failed"
                 continue
             new_64 = masque_config_64(staging)
             if new_64 and old_64 and new_64 == old_64 and attempt < max_register_tries:
-                last_error = f"/64 device sama ({new_64}); registrasi ulang"
+                last_error = f"same device /64 ({new_64}); registering again"
                 continue
             try:
                 os.replace(staging, MASQUE_CONFIG)
             except OSError as exc:
-                return rollback(f"pasang config baru gagal: {exc}")
+                return rollback(f"installing the new config failed: {exc}")
             # The old usque is about to be stopped; tell the front proxy to
             # hold new CONNECTs until the new identity is verified.
             state["health"] = "degraded"
@@ -678,12 +678,12 @@ def masque_hop(state: dict | None = None, back_at: float = 0.0,
                         "device_64_old": old_64,
                         "device_64_new": new_64}
             last_error = (
-                f"egress baru tidak lolos verifikasi "
+                f"new egress did not pass verification "
                 f"(warp={after.get('warp')!r} ip={new_ip!r} "
                 f"burnt={is_burnt(state, new_ip, now)})")
             if attempt < max_register_tries:
                 continue
-        return rollback(last_error or "hop MASQUE gagal")
+        return rollback(last_error or "MASQUE hop failed")
     finally:
         lock.__exit__(None, None, None)
 
@@ -774,7 +774,7 @@ def main(argv: list[str] | None = None) -> int:
         return _cli_status(args)
     if cmd == "profile-64":
         return _cli_profile_64(args)
-    print(f"perintah tidak dikenal: {cmd}", file=sys.stderr)
+    print(f"unknown command: {cmd}", file=sys.stderr)
     return 2
 
 

@@ -255,19 +255,19 @@ func setHeader(headers map[string]string, name, value string) bool {
 func SyncOpenCode(ctx context.Context, client *Client, cfg config.Config) SyncResult {
 	res := SyncResult{}
 	if cfg.RouterPassword == "" {
-		res.Error = "ROUTER_PASSWORD kosong; sinkronisasi model/header dilewati"
+		res.Error = "ROUTER_PASSWORD is empty; model/header sync skipped"
 		return res
 	}
 	loginCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	if err := client.Login(loginCtx, cfg.RouterPassword); err != nil {
-		res.Error = "login dashboard gagal: " + err.Error()
+		res.Error = "dashboard login failed: " + err.Error()
 		return res
 	}
 
 	live, err := fetchOpenCodeFreeModels(ctx, 30*time.Second)
 	if err != nil {
-		res.Error = "baca katalog upstream gagal: " + err.Error()
+		res.Error = "reading upstream catalog failed: " + err.Error()
 		return res
 	}
 	res.LiveModels = len(live)
@@ -282,7 +282,7 @@ func SyncOpenCode(ctx context.Context, client *Client, cfg config.Config) SyncRe
 
 	custom, err := client.ListCustomModels(ctx)
 	if err != nil {
-		res.Error = "baca custom models gagal: " + err.Error()
+		res.Error = "reading custom models failed: " + err.Error()
 		return res
 	}
 	existing := map[string]bool{}

@@ -1,0 +1,51 @@
+# ocproxyhop: OpenCode Free proxy pool for 9Router.
+# The image tag can be overridden with OC_IMAGE_TAG.
+
+services:
+  ocproxyhop:
+    image: ghcr.io/armandho-dev/ocproxyhop-proxy:${OC_IMAGE_TAG:-latest}
+    container_name: ocproxyhop
+    restart: unless-stopped
+    environment:
+      ROUTER_BASE: ${ROUTER_BASE:-http://9router:20128}
+      ROUTER_PASSWORD: ${ROUTER_PASSWORD:-}
+      DOCKER_DISCOVERY: ${DOCKER_DISCOVERY:-true}
+      PROXY_HOST: ${PROXY_HOST:-}
+      HOST_IP: ${HOST_IP:-}
+      PROXY_URL: ${PROXY_URL:-}
+      FRONT_GRACE_S: ${FRONT_GRACE_S:-20}
+      AUTOSETUP_ENABLED: ${AUTOSETUP_ENABLED:-true}
+      NINE_ROUTER_API_KEY: ${NINE_ROUTER_API_KEY:-}
+      PROXY_USER: ${PROXY_USER:-ocproxyhop}
+      PROXY_PASS: ${PROXY_PASS:-}
+      HOP_TOKEN: ${HOP_TOKEN:-}
+      MASQUE_HTTP2: ${MASQUE_HTTP2:-}
+      MASQUE_UPSTREAM_PROXY: ${MASQUE_UPSTREAM_PROXY:-}
+      MASQUE_INSECURE: ${MASQUE_INSECURE:-}
+      OPENCODE_SYNC_ENABLED: ${OPENCODE_SYNC_ENABLED:-true}
+      OPENCODE_SYNC_INTERVAL_S: ${OPENCODE_SYNC_INTERVAL_S:-21600}
+      PROBE_MODEL: ${PROBE_MODEL:-}
+      PROBE_ENABLED: ${PROBE_ENABLED:-true}
+      PROBE_INTERVAL_S: ${PROBE_INTERVAL_S:-600}
+      PROBE_INTERVAL_MAX_S: ${PROBE_INTERVAL_MAX_S:-1800}
+      PROBE_DAILY_BUDGET: ${PROBE_DAILY_BUDGET:-40}
+      WATCHDOG_ENABLED: ${WATCHDOG_ENABLED:-true}
+      WATCHDOG_INTERVAL_S: ${WATCHDOG_INTERVAL_S:-300}
+    volumes:
+      - ocproxyhop-state:/var/lib/ocproxyhop
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    group_add:
+      - "${DOCKER_GID:-999}"
+    ports:
+      - "${PROXY_PUBLISH_ADDR:-0.0.0.0}:${PROXY_PUBLISH_PORT:-1080}:1080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+
+volumes:
+  ocproxyhop-state:
